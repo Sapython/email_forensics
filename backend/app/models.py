@@ -62,7 +62,7 @@ class ImportJob(Base):
     mode: Mapped[str] = mapped_column(String(20), default="initial")  # initial|incremental
     status: Mapped[str] = mapped_column(
         String(20), default="queued"
-    )  # queued|running|succeeded|failed|skipped
+    )  # pending_dispatch|queued|running|succeeded|failed|skipped
     imported_count: Mapped[int] = mapped_column(Integer, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

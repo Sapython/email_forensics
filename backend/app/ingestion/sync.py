@@ -307,9 +307,12 @@ def run_sync_job(job_id: str) -> None:
     connection_id: str | None = None
 
     try:
-        job = session.get(ImportJob, job_id)
+        # Dispatch holds this row lock until the broker has accepted the job.
+        job = session.get(ImportJob, job_id, with_for_update=True)
         if job is None:
             logger.warning("sync job %s no longer exists", job_id)
+            return
+        if job.status != "queued":
             return
 
         connection_id = job.connection_id
