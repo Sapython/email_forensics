@@ -10,6 +10,7 @@
 #   --profile mlops      MLflow (PostgreSQL + MinIO; create the "mlflow" bucket)
 #   --profile traffic    runner-traffic (offline PCAP analysis)
 #   --profile tailscale  private worker connectivity (needs ./secrets/tailscale_authkey)
+#   --profile host-monitoring  cAdvisor, node-exporter and Alloy (host-wide access)
 #
 # Security model:
 #   - Every credential is a Docker secret mounted under /run/secrets; no secret
@@ -747,6 +748,7 @@ services:
     logging: *default-logging
 
   alloy:
+    profiles: ["host-monitoring"]
     image: grafana/alloy:v1.23.0
     restart: unless-stopped
     command:
@@ -789,6 +791,7 @@ services:
     logging: *default-logging
 
   cadvisor:
+    profiles: ["host-monitoring"]
     image: ghcr.io/google/cadvisor:v0.53.0
     restart: unless-stopped
     privileged: true
@@ -807,6 +810,7 @@ services:
     logging: *default-logging
 
   node-exporter:
+    profiles: ["host-monitoring"]
     image: prom/node-exporter:v1.13.1
     restart: unless-stopped
     command:
@@ -856,7 +860,7 @@ services:
   blackbox-exporter:
     image: prom/blackbox-exporter:v0.30.0
     restart: unless-stopped
-    # app access lets probes reach frontend/backend-api; no published ports.
+    # app access lets the probe reach backend-api; no published ports.
     networks: [monitoring, app]
     logging: *default-logging
 

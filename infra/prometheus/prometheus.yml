@@ -22,13 +22,24 @@ scrape_configs:
     static_configs:
       - targets: ["otel-collector:8889"]
 
+  # Discover optional host-monitoring exporters only when their Compose DNS records exist.
   - job_name: cadvisor
-    static_configs:
-      - targets: ["cadvisor:8080"]
+    dns_sd_configs:
+      - names: ["cadvisor"]
+        type: A
+        port: 8080
+    relabel_configs:
+      - target_label: instance
+        replacement: cadvisor:8080
 
   - job_name: node-exporter
-    static_configs:
-      - targets: ["node-exporter:9100"]
+    dns_sd_configs:
+      - names: ["node-exporter"]
+        type: A
+        port: 9100
+    relabel_configs:
+      - target_label: instance
+        replacement: node-exporter:9100
 
   - job_name: postgres-exporter
     static_configs:
@@ -44,7 +55,6 @@ scrape_configs:
       module: [http_2xx]
     static_configs:
       - targets:
-          - http://frontend:3000
           - http://backend-api:8000/health
           - http://grafana:3000/api/health
           - http://prometheus:9090/-/healthy
