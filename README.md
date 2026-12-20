@@ -126,8 +126,8 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml \
   --profile mlops --profile training --profile traffic up -d
 ```
 
-- **No Traefik and no host ports in production.** `frontend` and `backend-api` sit on the
-  `app` bridge network only. Nothing in this file makes them reachable from outside Docker.
+- **No Traefik or published ports in the base production file.** `frontend` and
+  `backend-api` communicate on the `app` bridge network. The API also joins `data`.
   Add your own ingress layer (load balancer, tunnel, separate proxy backed by an override
   file, or the optional Tailscale profile) when you need public access. `PROD_PUBLIC_API_URL`
   and `PROD_CORS_ORIGINS` only configure the frontend build and API CORS; they do not create
