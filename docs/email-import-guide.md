@@ -12,6 +12,8 @@ A follow-along guide for adding **email importing** to this project. By the end 
 Everything is written for the conventions already in this repository: FastAPI in `backend/`, Celery workers, shared helpers in `packages/service_kit`, gRPC/Celery parsing in `runners/email`, MinIO, PostgreSQL, and Docker secrets.
 
 > **Who this is for:** you're building the feature by hand and want to understand each piece. Code snippets are sketches you can adapt — they are intentionally small enough to read, not copy-paste-complete production modules.
+>
+> **Implemented path in this repository:** the Gmail OAuth connector, `.eml` upload pipeline, sync jobs, production secret/compose wiring, and deployment steps for `https://forensics.sapython.me` are documented in [`gmail-import-deployment.md`](gmail-import-deployment.md). Where that implementation differs from the sketches below, it uses more conservative cursor checkpointing (no history-ID advance until all initial pages or incremental history pages are processed) so a worker crash cannot skip mail.
 
 ---
 

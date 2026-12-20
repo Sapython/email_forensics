@@ -97,6 +97,18 @@ def redis_url(db: int | None = None) -> str:
     return f"redis://{auth}{host}:{port}/{database}"
 
 
+def postgres_url() -> str:
+    host = env("POSTGRES_HOST", "localhost") or "localhost"
+    port = env_int("POSTGRES_PORT", 5432)
+    database = env("POSTGRES_DB", "emailforensic") or "emailforensic"
+    user = env("POSTGRES_USER", "emailforensic") or "emailforensic"
+    password = env_or_file("POSTGRES_PASSWORD", "") or ""
+    return (
+        f"postgresql+psycopg://{_quote(user)}:{_quote(password)}"
+        f"@{host}:{port}/{_quote(database)}"
+    )
+
+
 def create_celery_app(service_name: str, *, default_queue: str, **config: Any) -> Celery:
     """Create a Celery app wired to the stack's RabbitMQ broker and Redis backend."""
 

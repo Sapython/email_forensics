@@ -7,11 +7,162 @@ The compose stack starts this with:
 
 from __future__ import annotations
 
+import logging
+from datetime import UTC, datetime, timedelta
+
+from celery import chain
 from email_forensics_kit import create_celery_app
+from email_forensics_kit.storage import get_json_object, parsed_message_key
+from sqlalchemy import select
+
+from app.db import SessionLocal
+from app.ingestion.sync import RetryableSyncError, mark_job_failed, run_sync_job
+from app.models import ImportedMessage, ImportJob, MailboxConnection
+
+logger = logging.getLogger(__name__)
 
 celery_app = create_celery_app("backend-orchestrator", default_queue="orchestration")
+celery_app.conf.beat_schedule = {
+    "sync-mailboxes-every-15-minutes": {
+        "task": "orchestration.sync_all_connections",
+        "schedule": 900.0,
+    },
+    "recover-pending-parses-every-5-minutes": {
+        "task": "orchestration.recover_pending_parses",
+        "schedule": 300.0,
+    },
+}
 
 
 @celery_app.task(name="orchestration.ping")
 def ping() -> dict[str, str]:
     return {"status": "ok", "service": "backend-orchestrator"}
+
+
+@celery_app.task(name="orchestration.request_parse")
+def request_parse(imported_message_id: str) -> None:
+    """Start runner_email parse -> backend finalize for one stored raw message."""
+
+    with SessionLocal() as session:
+        row = session.get(ImportedMessage, imported_message_id)
+        if row is None:
+            return
+        investigation_id, object_key = row.investigation_id, row.minio_key
+
+    parse_sig = celery_app.signature(
+        "runner_email.parse_email_object",
+        args=[investigation_id, object_key],
+    ).set(queue="runner_email")
+    finalize_sig = finalize_parsed.s(imported_message_id).set(queue="orchestration")
+    chain(parse_sig, finalize_sig).apply_async()
+
+
+@celery_app.task(name="orchestration.finalize_parsed")
+def finalize_parsed(result: dict | None, imported_message_id: str) -> None:
+    """Persist runner-email parse output, or the failure, on the message row."""
+
+    with SessionLocal() as session:
+        row = session.get(ImportedMessage, imported_message_id)
+        if row is None:
+            return
+        if not isinstance(result, dict) or not result.get("ok"):
+            row.parse_status = "failed"
+            error = result.get("error") if isinstance(result, dict) else "parse failed"
+            row.parse_error = str(error or "parse failed")[:2000]
+        else:
+            # The runner stored the parsed summary in MinIO instead of sending
+            # message bodies through Celery results/logs.
+            email = get_json_object(
+                parsed_message_key(row.investigation_id, row.sha256)
+            )
+            row.parse_status = "parsed"
+            row.parse_error = None
+            row.subject = email.get("subject") or None
+            row.from_address = email.get("from_address") or None
+            row.parsed = email
+            if not row.internet_message_id:
+                headers = email.get("headers") or {}
+                row.internet_message_id = headers.get("message-id") or None
+        session.commit()
+
+
+@celery_app.task(bind=True, name="orchestration.sync_connection", max_retries=5)
+def sync_connection(self, job_id: str) -> None:
+    """Run a mailbox sync job, retrying transient provider/network failures."""
+
+    try:
+        run_sync_job(job_id)
+    except RetryableSyncError as exc:
+        if self.request.retries >= self.max_retries:
+            mark_job_failed(job_id, str(exc))
+            raise
+        countdown = min(60 * (2 ** self.request.retries), 900)
+        raise self.retry(exc=exc, countdown=countdown)
+
+
+@celery_app.task(name="orchestration.sync_all_connections")
+def sync_all_connections() -> int:
+    """Queue incremental syncs for active connections without an in-flight job."""
+
+    queued = 0
+    with SessionLocal() as session:
+        connections = session.scalars(
+            select(MailboxConnection).where(
+                MailboxConnection.status == "active",
+                MailboxConnection.investigation_id.is_not(None),
+            )
+        ).all()
+        for connection in connections:
+            active_job = session.scalar(
+                select(ImportJob.id)
+                .where(
+                    ImportJob.connection_id == connection.id,
+                    ImportJob.status.in_(("queued", "running")),
+                )
+                .limit(1)
+            )
+            if active_job is not None:
+                continue
+
+            job = ImportJob(
+                connection_id=connection.id,
+                investigation_id=connection.investigation_id,
+                mode="incremental",
+                status="queued",
+            )
+            session.add(job)
+            session.commit()
+            try:
+                sync_connection.delay(job.id)
+            except Exception:
+                logger.exception("could not enqueue sync job %s", job.id)
+                job.status = "failed"
+                job.error = "Could not enqueue sync job"
+                job.finished_at = datetime.now(UTC)
+                session.commit()
+                continue
+            queued += 1
+    return queued
+
+
+@celery_app.task(name="orchestration.recover_pending_parses")
+def recover_pending_parses() -> int:
+    """Re-enqueue rows left pending when the broker or runner was unavailable."""
+
+    cutoff = datetime.now(UTC) - timedelta(minutes=2)
+    with SessionLocal() as session:
+        rows = session.scalars(
+            select(ImportedMessage)
+            .where(
+                ImportedMessage.parse_status == "pending",
+                ImportedMessage.created_at < cutoff,
+            )
+            .order_by(ImportedMessage.created_at)
+            .limit(100)
+        ).all()
+        message_ids = [row.id for row in rows]
+    for message_id in message_ids:
+        request_parse.delay(message_id)
+    if message_ids:
+        logger.info("re-enqueued %s pending email parse task(s)", len(message_ids))
+    return len(message_ids)

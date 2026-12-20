@@ -11,6 +11,7 @@ from email_forensics_kit import (
     ConfigError,
     create_celery_app,
     env_or_file,
+    postgres_url,
     rabbitmq_url,
     read_secret,
     redis_url,
@@ -68,6 +69,27 @@ def test_rabbitmq_and_redis_urls_use_secret_files(tmp_path: Path) -> None:
         )
         assert redis_url() == "redis://:redis-secret@redis:6379/1"
         assert redis_url(db=0) == "redis://:redis-secret@redis:6379/0"
+
+
+def test_postgres_url_uses_secret_file(tmp_path: Path) -> None:
+    secret = tmp_path / "postgres_password"
+    secret.write_text("p@ss/word\n")
+    with patch.dict(
+        os.environ,
+        {
+            "POSTGRES_HOST": "postgres",
+            "POSTGRES_PORT": "5432",
+            "POSTGRES_DB": "emailforensic",
+            "POSTGRES_USER": "emailforensic",
+            "POSTGRES_PASSWORD": "ignored",
+            "POSTGRES_PASSWORD_FILE": str(secret),
+        },
+        clear=False,
+    ):
+        assert (
+            postgres_url()
+            == "postgresql+psycopg://emailforensic:p%40ss%2Fword@postgres:5432/emailforensic"
+        )
 
 
 def test_celery_app_uses_default_queue() -> None:

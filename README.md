@@ -62,6 +62,54 @@ The gRPC servicers currently return stub results, except `runner-email`, which p
 parts, headers, bodies and attachments with the standard library. Celery tasks call the same
 `app.service` functions, so replacing a stub updates both entrypoints.
 
+## Mailbox import (Gmail, IMAP, POP3, and `.eml`)
+
+The backend supports read-only Gmail OAuth import, generic IMAP and POP3 imports using
+passwords/app passwords, plus direct `.eml` upload for forensic investigations. Raw RFC
+822 bytes are stored content-addressed in MinIO, metadata and mailbox connections live in
+Postgres (applied with Alembic), and parsing runs through
+`runner_email.parse_email_object` → `orchestration.finalize_parsed`. Parsed summaries are
+stored back in MinIO at `investigations/<id>/parsed/<sha256>.json` and only tiny status
+dicts cross Celery, keeping message bodies out of broker results and worker logs. Postgres
+tables are `mailbox_connections`, `import_jobs`, and `imported_messages`.
+
+- **Production target:** `https://forensics.sapython.me`
+- **Google OAuth redirect URI:** `https://forensics.sapython.me/api/v1/oauth/gmail/callback`
+- **Public routes:** `/health` and `/api/v1/contract`; mailbox/import routes require
+  `X-API-Key` (see `backend/app/routes/`). The Gmail OAuth callback relies on single-use
+  Redis state because Google's browser redirect cannot send an API key.
+- **IMAP/POP3 connection API:** `POST /api/v1/connections` creates a connection from
+  `provider`, `display_name`, `investigation_id`, `config` (`host`, optional `port`,
+  `security` `ssl`/`starttls`, `batch_size`; IMAP also `mailbox` and optional `since`), and
+  `credentials` (`username`, `password`). Credentials are encrypted and redacted from
+  responses/validation errors. `POST /api/v1/connections/{id}/sync` works for all providers.
+- **Mailbox TLS/SSRF:** IMAP/POP3 are TLS-only with certificate/hostname verification.
+  Hosts resolving to loopback/private/link-local/mixed addresses are blocked unless the
+  operator sets `MAILBOX_ALLOW_PRIVATE_HOSTS=true` (production:
+  `PROD_MAILBOX_ALLOW_PRIVATE_HOSTS=true`). Sockets are pinned to the validated IP.
+- **Read-only protocol behavior:** IMAP uses `EXAMINE` + `BODY.PEEK[]` with
+  `UIDVALIDITY`/`last_uid` cursors; POP3 uses `UIDL` + `RETR` and never issues `DELE`,
+  storing handled UIDLs in the cursor. Active connections sync every 15 minutes.
+- **Dependencies/secrets:** `alembic`, `async-timeout`, `cryptography`, `httpx`,
+  `python-multipart`, `redis` in `backend`; `minio` in `packages/service_kit`. Production secrets `api_key`,
+  `token_encryption_key`, and operator-supplied `google_client_secret` are mounted by
+  `docker-compose.prod.yml`; see `secrets/README.md`.
+- **Migrations:** `python -m app.migrate upgrade head` in dev, or
+  `docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm backend-api -m app.migrate upgrade head`
+  in production.
+- **Tests:** `uv run pytest` covers crypto, OAuth PKCE/state, Gmail pagination/history/
+  fallback/auth handling, token refresh, API-key gating, runner object parsing, IMAP/POP3
+  batching/cursors/read-only behavior/auth errors, host SSRF checks, and connection API
+  credential redaction.
+
+Full Google Cloud setup, secret population, deployment steps, curl walkthrough, sync
+semantics, and troubleshooting for Gmail are in
+[`docs/gmail-import-deployment.md`](docs/gmail-import-deployment.md). IMAP/POP3 endpoint
+examples, cursor semantics, TLS/SSRF behavior, limitations, and troubleshooting are in
+[`docs/imap-pop3-import.md`](docs/imap-pop3-import.md). The longer design walkthrough in
+`docs/email-import-guide.md` remains useful background; the implemented connectors use
+the conservative cursor checkpointing described in the guides.
+
 ## Development
 
 ```bash
@@ -117,15 +165,23 @@ include a reverse proxy, publish host ports, or require any external network.
 
 ```bash
 cp .env.prod.example .env.prod
-$EDITOR .env.prod                          # public URLs, registry, non-secret settings
+$EDITOR .env.prod                          # public URLs (forensics.sapython.me), registry, non-secret settings
 ./scripts/generate-secrets.sh              # writes ./secrets/* with mode 600 (gitignored)
 # optional: put a Tailscale auth key in ./secrets/tailscale_authkey
+# Gmail: put the Google OAuth Web client secret in ./secrets/google_client_secret
+#        and the client ID in PROD_GOOGLE_CLIENT_ID inside .env.prod
 
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 docker compose --env-file .env.prod -f docker-compose.prod.yml \
   --profile mlops --profile training --profile traffic up -d
 ```
 
+For a backend-only Gmail/`.eml` deployment at `forensics.sapython.me`, follow
+[`docs/gmail-import-deployment.md`](docs/gmail-import-deployment.md), which lists the
+targeted services to start and the ingress/redirect-URI requirements.
+
+- **Database migrations run on deploy.** The API and orchestrator wait for
+  `backend-migrate` to finish applying Alembic migrations.
 - **No Traefik or published ports in the base production file.** `frontend` and
   `backend-api` communicate on the `app` bridge network. The API also joins `data`.
   Add your own ingress layer (load balancer, tunnel, separate proxy backed by an override

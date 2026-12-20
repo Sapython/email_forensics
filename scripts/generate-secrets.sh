@@ -40,6 +40,8 @@ gen_hex grafana_admin_password 16
 gen_hex grafana_secret_key 32
 gen_hex flower_password 16
 gen_hex app_secret_key 32
+gen_hex api_key 32
+gen_hex token_encryption_key 32
 
 # Neo4j's NEO4J_AUTH_FILE expects the full "user/password" value.
 tmp="$(mktemp "$SECRETS_DIR/.neo4j_auth.XXXXXX")"
@@ -71,6 +73,16 @@ if [[ ! -e "$ts_file" ]]; then
 fi
 if [[ ! -s "$ts_file" ]]; then
   echo "  NOTE  tailscale_authkey is empty; populate it before using --profile tailscale"
+fi
+
+# The Google OAuth client secret is issued by Google Cloud, not generated.
+google_file="$SECRETS_DIR/google_client_secret"
+if [[ ! -e "$google_file" ]]; then
+  : > "$google_file"
+  chmod 600 "$google_file"
+fi
+if [[ ! -s "$google_file" ]]; then
+  echo "  NOTE  google_client_secret is empty; populate it before connecting Gmail"
 fi
 
 echo "Secrets are ready in $SECRETS_DIR (mode 600)."

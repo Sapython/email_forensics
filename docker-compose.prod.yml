@@ -91,6 +91,19 @@ x-prod-data-secrets: &prod-data-secrets
   - minio_root_password
   - app_secret_key
 
+# backend-api and backend-orchestrator also need mailbox token encryption and
+# the Google OAuth client secret (the orchestrator refreshes access tokens).
+x-prod-backend-secrets: &prod-backend-secrets
+  - postgres_password
+  - neo4j_password
+  - redis_password
+  - rabbitmq_password
+  - minio_root_password
+  - app_secret_key
+  - api_key
+  - token_encryption_key
+  - google_client_secret
+
 services:
   # ---------------------------------------------------------------------------
   # 01. Gateway
@@ -110,7 +123,7 @@ services:
       dockerfile: Dockerfile
       target: prod
       args:
-        NEXT_PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://api.forensics.example.com}
+        NEXT_PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://forensics.sapython.me}
         INTERNAL_API_URL: http://backend-api:8000
     restart: unless-stopped
     working_dir: /app
@@ -122,7 +135,7 @@ services:
       PORT: "3000"
       NEXT_TELEMETRY_DISABLED: "1"
       INTERNAL_API_URL: http://backend-api:8000
-      NEXT_PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://api.forensics.example.com}
+      NEXT_PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://forensics.sapython.me}
       APP_SECRET_KEY_FILE: /run/secrets/app_secret_key
     secrets:
       - app_secret_key
@@ -141,6 +154,22 @@ services:
   # ---------------------------------------------------------------------------
   # 03. Main Backend
   # ---------------------------------------------------------------------------
+  backend-migrate:
+    image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: prod
+    command: ["-m", "app.migrate", "upgrade", "head"]
+    environment: *prod-data-env
+    secrets:
+      - postgres_password
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *default-logging
+
   backend-api:
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
@@ -160,15 +189,25 @@ services:
       - "8000"
       - --workers
       - "${PROD_API_WORKERS:-2}"
+      - --no-access-log
       - --proxy-headers
       - --forwarded-allow-ips=*
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: backend-api
-      CORS_ORIGINS: ${PROD_CORS_ORIGINS:-https://forensics.example.com}
-    secrets: *prod-data-secrets
+      CORS_ORIGINS: ${PROD_CORS_ORIGINS:-https://forensics.sapython.me}
+      API_KEY_FILE: /run/secrets/api_key
+      TOKEN_ENCRYPTION_KEY_FILE: /run/secrets/token_encryption_key
+      GOOGLE_CLIENT_ID: ${PROD_GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
+      PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://forensics.sapython.me}
+      GMAIL_REDIRECT_URI: ${PROD_GMAIL_REDIRECT_URI:-https://forensics.sapython.me/api/v1/oauth/gmail/callback}
+      MAILBOX_ALLOW_PRIVATE_HOSTS: ${PROD_MAILBOX_ALLOW_PRIVATE_HOSTS:-false}
+    secrets: *prod-backend-secrets
     networks: [app, data]
     depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       neo4j:
@@ -214,9 +253,15 @@ services:
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: backend-orchestrator
-    secrets: *prod-data-secrets
+      TOKEN_ENCRYPTION_KEY_FILE: /run/secrets/token_encryption_key
+      GOOGLE_CLIENT_ID: ${PROD_GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
+      MAILBOX_ALLOW_PRIVATE_HOSTS: ${PROD_MAILBOX_ALLOW_PRIVATE_HOSTS:-false}
+    secrets: *prod-backend-secrets
     networks: [app, data]
     depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       neo4j:
@@ -1001,6 +1046,12 @@ secrets:
     file: ${PROD_SECRETS_DIR:-./secrets}/flower_password
   app_secret_key:
     file: ${PROD_SECRETS_DIR:-./secrets}/app_secret_key
+  api_key:
+    file: ${PROD_SECRETS_DIR:-./secrets}/api_key
+  token_encryption_key:
+    file: ${PROD_SECRETS_DIR:-./secrets}/token_encryption_key
+  google_client_secret:
+    file: ${PROD_SECRETS_DIR:-./secrets}/google_client_secret
   tailscale_authkey:
     file: ${PROD_SECRETS_DIR:-./secrets}/tailscale_authkey
 

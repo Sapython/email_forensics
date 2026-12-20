@@ -4,9 +4,13 @@ version = "0.1.0"
 description = "Small runtime helpers shared by Email Forensics Python services."
 requires-python = ">=3.11"
 dependencies = [
+    # Distroless runs Python 3.11.2, where redis-py needs async-timeout.
+    # The newer 3.11 build image would otherwise omit it.
+    "async-timeout>=4.0.3,<6; python_version == '3.11'",
     "celery[redis]>=5.4,<6",
     "email-forensics-contracts",
     "grpcio>=1.81.2,<2",
+    "minio>=7.2,<8",
 ]
 
 [tool.uv.sources]
