@@ -102,6 +102,7 @@ services:
   # 02. Frontend
   # ---------------------------------------------------------------------------
   frontend:
+    profiles: ["frontend"]
     image: "${IMAGE_REGISTRY:-email-forensics}/frontend:${IMAGE_TAG:-prod}"
     build:
       context: ./frontend
@@ -970,31 +971,31 @@ networks:
 
 secrets:
   postgres_password:
-    file: ./secrets/postgres_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/postgres_password
   neo4j_password:
-    file: ./secrets/neo4j_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/neo4j_password
   neo4j_auth:
-    file: ./secrets/neo4j_auth
+    file: ${PROD_SECRETS_DIR:-./secrets}/neo4j_auth
   redis_password:
-    file: ./secrets/redis_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/redis_password
   redis_exporter_password:
-    file: ./secrets/redis_exporter_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/redis_exporter_password
   rabbitmq_password:
-    file: ./secrets/rabbitmq_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/rabbitmq_password
   rabbitmq_config:
-    file: ./secrets/rabbitmq_config
+    file: ${PROD_SECRETS_DIR:-./secrets}/rabbitmq_config
   minio_root_password:
-    file: ./secrets/minio_root_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/minio_root_password
   grafana_admin_password:
-    file: ./secrets/grafana_admin_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/grafana_admin_password
   grafana_secret_key:
-    file: ./secrets/grafana_secret_key
+    file: ${PROD_SECRETS_DIR:-./secrets}/grafana_secret_key
   flower_password:
-    file: ./secrets/flower_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/flower_password
   app_secret_key:
-    file: ./secrets/app_secret_key
+    file: ${PROD_SECRETS_DIR:-./secrets}/app_secret_key
   tailscale_authkey:
-    file: ./secrets/tailscale_authkey
+    file: ${PROD_SECRETS_DIR:-./secrets}/tailscale_authkey
 
 volumes:
   postgres_data:

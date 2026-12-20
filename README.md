@@ -132,6 +132,9 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml \
   file, or the optional Tailscale profile) when you need public access. `PROD_PUBLIC_API_URL`
   and `PROD_CORS_ORIGINS` only configure the frontend build and API CORS; they do not create
   routing.
+- **Frontend and host monitoring are opt-in.** Enable the `frontend` profile only after
+  supplying `frontend/Dockerfile`. Enable the `host-monitoring` profile on dedicated hosts
+  that need Alloy, cAdvisor and node-exporter.
 - **No monitoring or admin ports are published.** Grafana, Prometheus, Alertmanager, Flower,
   RabbitMQ management, Neo4j Browser, MinIO console and MLflow are reachable only on internal
   Docker networks. Use an SSH tunnel to the container IP on the protected host, or enable the
@@ -145,7 +148,8 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml \
   `psycopg2-binary` and `boto3`, which the upstream image lacks.
 - **Production secrets** are file-backed Docker secrets (not Swarm-external secrets), so the
   same file works with plain `docker compose` or another orchestrator that mounts files. See
-  `secrets/README.md` for the format of every secret.
+  `secrets/README.md` for the format of every secret. Set `PROD_SECRETS_DIR` to keep them
+  outside the checkout.
 - **RabbitMQ 4 / Redis 7** do not support the password-file variables used by some images.
   RabbitMQ receives a generated `rabbitmq_config.conf` through `RABBITMQ_CONFIG_FILE`
   (`default_user` / `default_pass`); Redis is started by
@@ -153,6 +157,25 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml \
   `/run/secrets/redis_password`.
 - **MLflow bucket**: if you prefer a different bucket, change `--artifacts-destination` in
   `docker-compose.prod.yml`.
+
+### Dokploy
+
+Configure a Docker Compose service with this Git repository as its source and
+`./docker-compose.prod.yml` as the Compose path. Set `PROD_SECRETS_DIR=../files/secrets`
+in Dokploy and generate secrets in the service's persistent `files/secrets` directory.
+On a rootful Docker host, keep that directory owned by root with mode `0700`. The
+individual files can then be `0444` so the containers' non-root users can read their own
+read-only mounts, while other host users cannot traverse the directory.
+
+Use the production file together with the Dokploy override:
+
+```bash
+docker compose -p <dokploy-app-name> -f docker-compose.prod.yml \
+  -f docker-compose.dokploy.yml up -d --build --remove-orphans --wait
+```
+
+The override binds the API to host loopback on `18400` (`DOKPLOY_API_PORT` can override it).
+Forward that port over SSH to access `/health`, `/docs`, and `/api/v1/contract`.
 
 ### MinIO image note (2026)
 
