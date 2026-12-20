@@ -607,9 +607,10 @@ services:
       - neo4j_data:/data
       - neo4j_logs:/logs
       - neo4j_plugins:/plugins
-    networks: [data]
+    # The official image downloads the enabled plugins at startup.
+    networks: [data, neo4j-egress]
     healthcheck:
-      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$$(cut -d/ -f2- /run/secrets/neo4j_auth)\" 'RETURN 1' >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "NEO4J_PASSWORD=\"$$(cut -d/ -f2- /run/secrets/neo4j_auth)\" cypher-shell -u neo4j 'RETURN 1' >/dev/null 2>&1"]
       interval: 15s
       timeout: 10s
       retries: 12
@@ -965,6 +966,8 @@ networks:
   data:
     driver: bridge
     internal: true
+  neo4j-egress:
+    driver: bridge
   monitoring:
     driver: bridge
     internal: true
