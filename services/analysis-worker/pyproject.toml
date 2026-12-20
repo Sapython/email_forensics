@@ -1,0 +1,26 @@
+[project]
+name = "email-forensics-analysis-worker"
+version = "0.1.0"
+description = "AI and analysis worker."
+requires-python = ">=3.11"
+dependencies = [
+    "email-forensics-contracts",
+    "email-forensics-service-kit",
+]
+
+[project.optional-dependencies]
+training = [
+    "jupyterlab>=4,<5",
+    "mlflow-skinny>=2.20,<4",
+]
+
+[tool.uv.sources]
+email-forensics-contracts = { path = "../../packages/contracts", editable = true }
+email-forensics-service-kit = { path = "../../packages/service_kit", editable = true }
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

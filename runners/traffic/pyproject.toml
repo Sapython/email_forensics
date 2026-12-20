@@ -1,0 +1,20 @@
+[project]
+name = "email-forensics-runner-traffic"
+version = "0.1.0"
+description = "Offline traffic analysis runner."
+requires-python = ">=3.11"
+dependencies = [
+    "email-forensics-contracts",
+    "email-forensics-service-kit",
+]
+
+[tool.uv.sources]
+email-forensics-contracts = { path = "../../packages/contracts", editable = true }
+email-forensics-service-kit = { path = "../../packages/service_kit", editable = true }
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

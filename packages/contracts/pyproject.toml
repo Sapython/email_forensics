@@ -1,0 +1,16 @@
+[project]
+name = "email-forensics-contracts"
+version = "0.1.0"
+description = "Generated gRPC stubs and shared contract package for all Email Forensics services."
+requires-python = ">=3.11"
+dependencies = [
+    "grpcio>=1.81.2,<2",
+    "protobuf>=6,<7",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["email_forensics_contracts*"]

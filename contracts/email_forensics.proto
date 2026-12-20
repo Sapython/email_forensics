@@ -1,0 +1,225 @@
+// Single source of truth for gRPC contracts between Email Forensics services.
+//
+// Regenerate the Python stubs after editing this file:
+//   ./scripts/generate_contracts.sh
+//
+// The FastAPI backend (HTTP) and backend-orchestrator (Celery) do not expose
+// gRPC services, but they use the same generated contract package for health
+// payloads, client stubs and contract introspection.
+
+syntax = "proto3";
+
+package email_forensics.v1;
+
+// ---------------------------------------------------------------------------
+// Common
+// ---------------------------------------------------------------------------
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;   // "SERVING" when the service is ready.
+  string service = 2;  // Logical service name, e.g. "runner-email".
+  string version = 3;
+}
+
+message Attachment {
+  string filename = 1;
+  string content_type = 2;
+  int64 size_bytes = 3;
+  bytes content = 4;
+}
+
+message Finding {
+  string kind = 1;
+  string summary = 2;
+  string severity = 3;      // e.g. "info", "low", "medium", "high".
+  double confidence = 4;    // 0.0 .. 1.0
+  repeated string evidence = 5;
+  map<string, string> attributes = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Runner: email
+// ---------------------------------------------------------------------------
+
+message ParseEmailRequest {
+  string investigation_id = 1;
+  bytes raw_message = 2;
+}
+
+message ParsedEmail {
+  string subject = 1;
+  string from_address = 2;
+  repeated string to_addresses = 3;
+  string text_body = 4;
+  string html_body = 5;
+  repeated Attachment attachments = 6;
+  map<string, string> headers = 7;
+}
+
+message ParseEmailResponse {
+  bool ok = 1;
+  string error = 2;
+  ParsedEmail email = 3;
+}
+
+service EmailRunner {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc ParseEmail(ParseEmailRequest) returns (ParseEmailResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Runner: network
+// ---------------------------------------------------------------------------
+
+message InspectNetworkRequest {
+  string investigation_id = 1;
+  repeated string domains = 2;
+  repeated string urls = 3;
+  repeated string ip_addresses = 4;
+}
+
+message NetworkObservation {
+  string kind = 1;
+  string target = 2;
+  string detail = 3;
+  map<string, string> attributes = 4;
+}
+
+message InspectNetworkResponse {
+  bool ok = 1;
+  string error = 2;
+  repeated NetworkObservation observations = 3;
+}
+
+service NetworkRunner {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc InspectNetwork(InspectNetworkRequest) returns (InspectNetworkResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Runner: browser
+// ---------------------------------------------------------------------------
+
+message InspectPageRequest {
+  string investigation_id = 1;
+  string url = 2;
+  bool take_screenshot = 3;
+}
+
+message PageObservation {
+  string final_url = 1;
+  string title = 2;
+  int32 status_code = 3;
+  repeated string resources = 4;
+  string screenshot_mime_type = 5;
+  bytes screenshot = 6;
+  map<string, string> metadata = 7;
+}
+
+message InspectPageResponse {
+  bool ok = 1;
+  string error = 2;
+  PageObservation page = 3;
+}
+
+service BrowserRunner {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc InspectPage(InspectPageRequest) returns (InspectPageResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Runner: attachment
+// ---------------------------------------------------------------------------
+
+message AnalyzeAttachmentRequest {
+  string investigation_id = 1;
+  string filename = 2;
+  string content_type = 3;
+  bytes content = 4;
+}
+
+message AnalyzeAttachmentResponse {
+  bool ok = 1;
+  string error = 2;
+  string sha256 = 3;
+  string detected_type = 4;
+  repeated Finding findings = 5;
+}
+
+service AttachmentRunner {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc AnalyzeAttachment(AnalyzeAttachmentRequest) returns (AnalyzeAttachmentResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Runner: traffic
+// ---------------------------------------------------------------------------
+
+message AnalyzeTrafficRequest {
+  string investigation_id = 1;
+  string filename = 2;
+  bytes pcap = 3;
+}
+
+message TrafficFlow {
+  string src = 1;
+  string dst = 2;
+  string protocol = 3;
+  int64 bytes = 4;
+  repeated string indicators = 5;
+}
+
+message AnalyzeTrafficResponse {
+  bool ok = 1;
+  string error = 2;
+  repeated TrafficFlow flows = 3;
+  repeated Finding findings = 4;
+}
+
+service TrafficRunner {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc AnalyzeTraffic(AnalyzeTrafficRequest) returns (AnalyzeTrafficResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Workers: analysis and scoring
+// ---------------------------------------------------------------------------
+
+message AnalyzeRequest {
+  string investigation_id = 1;
+  repeated string artifact_uris = 2;
+  map<string, string> parameters = 3;
+}
+
+message AnalyzeResponse {
+  bool ok = 1;
+  string error = 2;
+  repeated Finding findings = 3;
+}
+
+service AnalysisWorker {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Analyze(AnalyzeRequest) returns (AnalyzeResponse);
+}
+
+message ScoreRequest {
+  string investigation_id = 1;
+  repeated Finding findings = 2;
+  repeated NetworkObservation network_observations = 3;
+  repeated Finding attachment_findings = 4;
+}
+
+message ScoreResponse {
+  bool ok = 1;
+  string error = 2;
+  double score = 3;       // 0.0 .. 1.0 risk score.
+  string severity = 4;    // e.g. "unknown", "low", "medium", "high".
+  repeated string reasons = 5;
+}
+
+service ScoringWorker {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Score(ScoreRequest) returns (ScoreResponse);
+}

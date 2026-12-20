@@ -1,0 +1,1018 @@
+# Email Forensics — production stack
+#
+# Usage:
+#   cp .env.prod.example .env.prod          # set domains, registry, etc.
+#   ./scripts/generate-secrets.sh           # creates ./secrets/* (gitignored)
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+#
+# Optional profiles:
+#   --profile training   training-worker (dedicated compute; no published ports)
+#   --profile mlops      MLflow (PostgreSQL + MinIO; create the "mlflow" bucket)
+#   --profile traffic    runner-traffic (offline PCAP analysis)
+#   --profile tailscale  private worker connectivity (needs ./secrets/tailscale_authkey)
+#
+# Security model:
+#   - Every credential is a Docker secret mounted under /run/secrets; no secret
+#     values are placed in environment variables in this file.
+#   - Custom images must read the *_FILE variables at startup and keep them out
+#     of logs. Non-secret connection details stay in normal environment vars.
+#   - This stack publishes no host ports and includes no reverse proxy.
+#     frontend and backend-api are reachable only from inside the Docker
+#     networks below; attach your own ingress layer if you need one.
+#   - Databases, Redis, RabbitMQ and MinIO are on the internal "data" network.
+#   - Monitoring is on the internal "monitoring" network.
+#
+# Dockerfile contract (production targets):
+#   frontend                      -> ./frontend context, target "prod", distroless
+#                                    Node 22, /app/server.js, /nodejs/bin/node.
+#   Python services               -> repository root context (context: .).
+#   backend                       -> target "prod", gcr.io/distroless/python3-debian12:nonroot,
+#                                    entrypoint /usr/bin/python3.11.
+#   services/analysis-worker      -> target "prod" (slim) and "training" (Jupyter/MLflow).
+#   services/scoring-worker       -> target "prod", distroless Python 3.11.
+#   runners/email                 -> target "prod", distroless Python 3.11.
+#   runners/network               -> target "prod", python:3.12-slim-bookworm.
+#   runners/browser               -> target "prod", Playwright Python runtime.
+#   runners/attachment            -> target "prod", python:3.12-slim-bookworm.
+#   runners/traffic               -> target "prod", debian:bookworm-slim + Python.
+#   Celery app path: app.worker:celery_app. FastAPI app: app.main:app (/health).
+#   Shared contract: contracts/email_forensics.proto -> email_forensics_contracts.
+
+name: email-forensics-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-prod-runtime-env: &prod-runtime-env
+  ENVIRONMENT: production
+  LOG_LEVEL: ${PROD_LOG_LEVEL:-INFO}
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment=production
+
+x-prod-data-env: &prod-data-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${PROD_POSTGRES_DB:-emailforensic}
+  POSTGRES_USER: ${PROD_POSTGRES_USER:-emailforensic}
+  POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+  POSTGRES_SSL: "${PROD_POSTGRES_SSL:-false}"
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_USER: neo4j
+  NEO4J_PASSWORD_FILE: /run/secrets/neo4j_password
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD_FILE: /run/secrets/redis_password
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_USER: ${PROD_RABBITMQ_USER:-emailforensics}
+  RABBITMQ_PASSWORD_FILE: /run/secrets/rabbitmq_password
+  MINIO_ENDPOINT: minio:9000
+  MINIO_ACCESS_KEY: ${PROD_MINIO_ROOT_USER:-emailforensics}
+  MINIO_SECRET_KEY_FILE: /run/secrets/minio_root_password
+  MINIO_SECURE: "false"
+  APP_SECRET_KEY_FILE: /run/secrets/app_secret_key
+
+x-prod-forensics-clients-env: &prod-forensics-clients-env
+  RSPAMD_HOST: rspamd
+  RSPAMD_PORT: "11333"
+  CLAMAV_HOST: clamav
+  CLAMAV_PORT: "3310"
+
+x-prod-data-secrets: &prod-data-secrets
+  - postgres_password
+  - neo4j_password
+  - redis_password
+  - rabbitmq_password
+  - minio_root_password
+  - app_secret_key
+
+services:
+  # ---------------------------------------------------------------------------
+  # 01. Gateway
+  # ---------------------------------------------------------------------------
+  # No reverse proxy is included in production. Add your own ingress layer
+  # separately if frontend and backend-api need to be reachable from outside
+  # Docker; this file publishes no host ports.
+
+  # ---------------------------------------------------------------------------
+  # 02. Frontend
+  # ---------------------------------------------------------------------------
+  frontend:
+    image: "${IMAGE_REGISTRY:-email-forensics}/frontend:${IMAGE_TAG:-prod}"
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: prod
+      args:
+        NEXT_PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://api.forensics.example.com}
+        INTERNAL_API_URL: http://backend-api:8000
+    restart: unless-stopped
+    working_dir: /app
+    # gcr.io/distroless/nodejs22-debian12:nonroot has ENTRYPOINT /nodejs/bin/node.
+    command: ["server.js"]
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      NEXT_TELEMETRY_DISABLED: "1"
+      INTERNAL_API_URL: http://backend-api:8000
+      NEXT_PUBLIC_API_URL: ${PROD_PUBLIC_API_URL:-https://api.forensics.example.com}
+      APP_SECRET_KEY_FILE: /run/secrets/app_secret_key
+    secrets:
+      - app_secret_key
+    networks: [app]
+    depends_on:
+      backend-api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 03. Main Backend
+  # ---------------------------------------------------------------------------
+  backend-api:
+    image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    # Distroless Python 3.11 entrypoint is /usr/bin/python3.11; arguments follow below.
+    command:
+      - -m
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "${PROD_API_WORKERS:-2}"
+      - --proxy-headers
+      - --forwarded-allow-ips=*
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
+      OTEL_SERVICE_NAME: backend-api
+      CORS_ORIGINS: ${PROD_CORS_ORIGINS:-https://forensics.example.com}
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rspamd:
+        condition: service_started
+      clamav:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3.11", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  backend-orchestrator:
+    image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - --beat
+      - --schedule=/tmp/celerybeat-schedule
+      - --loglevel=INFO
+      - -Q
+      - orchestration
+      - --concurrency=2
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
+      OTEL_SERVICE_NAME: backend-orchestrator
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 04. AI & Analysis
+  # ---------------------------------------------------------------------------
+  analysis-worker:
+    image: "${IMAGE_REGISTRY:-email-forensics}/analysis-worker:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: services/analysis-worker/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - analysis
+      - --loglevel=INFO
+      - --concurrency=2
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env]
+      OTEL_SERVICE_NAME: analysis-worker
+      MODEL_DIR: /models
+    volumes:
+      # Populate this volume out-of-band, or let the worker pull models from MinIO.
+      - analysis_models:/models:ro
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  training-worker:
+    profiles: ["training"]
+    image: "${IMAGE_REGISTRY:-email-forensics}/analysis-training:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: services/analysis-worker/Dockerfile
+      target: training
+    restart: unless-stopped
+    working_dir: /app
+    # The "training" Dockerfile target owns its CMD (training script/entrypoint).
+    # No ports are published; access this service from the dedicated compute host
+    # over SSH or the optional Tailscale node.
+    shm_size: "2gb"
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env]
+      OTEL_SERVICE_NAME: training-worker
+      MODEL_DIR: /models
+      MLFLOW_TRACKING_URI: ${PROD_MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+    volumes:
+      - analysis_models:/models
+      - training_workspace:/workspace
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 05. Runners
+  # ---------------------------------------------------------------------------
+  runner-email:
+    image: "${IMAGE_REGISTRY:-email-forensics}/runner-email:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: runners/email/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    # Distroless Python 3.11 entrypoint: /usr/bin/python3.11.
+    command:
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - runner_email
+      - --loglevel=INFO
+      - --concurrency=4
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
+      OTEL_SERVICE_NAME: runner-email
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rspamd:
+        condition: service_started
+      clamav:
+        condition: service_started
+    logging: *default-logging
+
+  runner-network:
+    image: "${IMAGE_REGISTRY:-email-forensics}/runner-network:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: runners/network/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - runner_network
+      - --loglevel=INFO
+      - --concurrency=4
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
+      OTEL_SERVICE_NAME: runner-network
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  runner-browser:
+    image: "${IMAGE_REGISTRY:-email-forensics}/runner-browser:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: runners/browser/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    init: true
+    shm_size: "1gb"
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - runner_browser
+      - --loglevel=INFO
+      - --concurrency=2
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
+      OTEL_SERVICE_NAME: runner-browser
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  runner-attachment:
+    image: "${IMAGE_REGISTRY:-email-forensics}/runner-attachment:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: runners/attachment/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - runner_attachment
+      - --loglevel=INFO
+      - --concurrency=2
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
+      OTEL_SERVICE_NAME: runner-attachment
+      TMPDIR: /tmp
+    # Isolated temporary filesystem for attachment extraction; no host temp dirs.
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      clamav:
+        condition: service_started
+    logging: *default-logging
+
+  runner-traffic:
+    profiles: ["traffic"]
+    image: "${IMAGE_REGISTRY:-email-forensics}/runner-traffic:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: runners/traffic/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - runner_traffic
+      - --loglevel=INFO
+      - --concurrency=1
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env]
+      OTEL_SERVICE_NAME: runner-traffic
+      TMPDIR: /tmp
+    tmpfs:
+      - /tmp:size=2g,mode=1777
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 06. Scoring Engine
+  # ---------------------------------------------------------------------------
+  scoring-worker:
+    image: "${IMAGE_REGISTRY:-email-forensics}/scoring-worker:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: services/scoring-worker/Dockerfile
+      target: prod
+    restart: unless-stopped
+    working_dir: /app
+    # Distroless Python 3.11 entrypoint: /usr/bin/python3.11.
+    command:
+      - -m
+      - celery
+      - -A
+      - app.worker:celery_app
+      - worker
+      - -Q
+      - scoring
+      - --loglevel=INFO
+      - --concurrency=2
+    environment:
+      <<: [*prod-runtime-env, *prod-data-env]
+      OTEL_SERVICE_NAME: scoring-worker
+      MODEL_DIR: /models
+    volumes:
+      # Versioned scoring models; populate out-of-band before enabling scoring.
+      - scoring_models:/models:ro
+    secrets: *prod-data-secrets
+    networks: [app, data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 07. Security Engines
+  # ---------------------------------------------------------------------------
+  rspamd:
+    image: rspamd/rspamd:4.3
+    restart: unless-stopped
+    volumes:
+      - rspamd_data:/var/lib/rspamd
+      - ./infra/rspamd/local.d:/etc/rspamd/local.d:ro
+    networks: [app]
+    logging: *default-logging
+
+  clamav:
+    image: clamav/clamav:1.5.5-debian
+    restart: unless-stopped
+    volumes:
+      - clamav_data:/var/lib/clamav
+    networks: [app]
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 180s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 08. Database & Infrastructure
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PROD_POSTGRES_USER:-emailforensic}
+      POSTGRES_DB: ${PROD_POSTGRES_DB:-emailforensic}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    logging: *default-logging
+
+  neo4j:
+    image: neo4j:5.26-community
+    restart: unless-stopped
+    environment:
+      # neo4j_auth contains "neo4j/<neo4j_password>"; *_FILE is native to the
+      # official Neo4j image and is read before the server starts.
+      NEO4J_AUTH_FILE: /run/secrets/neo4j_auth
+      NEO4J_PLUGINS: '["apoc","graph-data-science"]'
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*,gds.*"
+      NEO4J_dbms_security_procedures_allowlist: "apoc.*,gds.*"
+      NEO4J_server_memory_heap_initial__size: 1G
+      NEO4J_server_memory_heap_max__size: 2G
+      NEO4J_server_memory_pagecache_size: 1G
+    secrets:
+      - neo4j_auth
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$$(cut -d/ -f2- /run/secrets/neo4j_auth)\" 'RETURN 1' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+    logging: *default-logging
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    # The official Redis image does not support REDIS_PASSWORD_FILE natively.
+    entrypoint: ["/usr/local/bin/redis-entrypoint.sh"]
+    environment:
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+    secrets:
+      - redis_password
+    volumes:
+      - redis_data:/data
+      - ./infra/scripts/redis-entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    hostname: rabbitmq
+    restart: unless-stopped
+    # RabbitMQ 4 removed RABBITMQ_DEFAULT_PASS_FILE. Instead, a generated secret
+    # (rabbitmq_config.conf containing default_user/default_pass) is mounted as
+    # the main config file; RABBITMQ_CONFIG_FILE adds the .conf suffix.
+    environment:
+      RABBITMQ_CONFIG_FILE: /run/secrets/rabbitmq_config
+    secrets:
+      - source: rabbitmq_config
+        target: rabbitmq_config.conf
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+    logging: *default-logging
+
+  minio:
+    # Upstream quay.io/minio/minio is no longer anonymously pullable (2026).
+    # pgsty/minio is a drop-in MinIO-compatible fork; override MINIO_IMAGE to
+    # point at a private mirror of the upstream image if you have one.
+    image: "${MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}"
+    restart: unless-stopped
+    command: ["minio", "server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${PROD_MINIO_ROOT_USER:-emailforensics}
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+    secrets:
+      - minio_root_password
+    volumes:
+      - minio_data:/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 09. Monitoring & Observability
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alerts.yml:/etc/prometheus/rules/alerts.yml:ro
+      - prometheus_data:/prometheus
+    # Needs app/data access to scrape exporters and app probes. No host ports.
+    networks: [monitoring, app, data]
+    depends_on:
+      alertmanager:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${PROD_GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_SECRET_KEY__FILE: /run/secrets/grafana_secret_key
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    secrets:
+      - grafana_admin_password
+      - grafana_secret_key
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+    networks: [monitoring]
+    depends_on:
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+    logging: *default-logging
+
+  loki:
+    image: grafana/loki:3.7.11
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./infra/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki_data:/loki
+    networks: [monitoring]
+    logging: *default-logging
+
+  alloy:
+    image: grafana/alloy:v1.23.0
+    restart: unless-stopped
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./infra/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock:ro"
+      - alloy_data:/var/lib/alloy/data
+    networks: [monitoring]
+    depends_on:
+      loki:
+        condition: service_started
+    logging: *default-logging
+
+  tempo:
+    image: grafana/tempo:2.10.11
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ./infra/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo_data:/var/tempo
+    networks: [monitoring]
+    logging: *default-logging
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./infra/otel/otel-collector.yml:/etc/otelcol-contrib/config.yaml:ro
+    networks: [app, monitoring]
+    depends_on:
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+    logging: *default-logging
+
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.53.0
+    restart: unless-stopped
+    privileged: true
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=15s
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    networks: [monitoring]
+    logging: *default-logging
+
+  node-exporter:
+    image: prom/node-exporter:v1.13.1
+    restart: unless-stopped
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host/root
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+    networks: [monitoring]
+    logging: *default-logging
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_USER: ${PROD_POSTGRES_USER:-emailforensic}
+    command:
+      - --datasource.uri=postgres:5432/${PROD_POSTGRES_DB:-emailforensic}?sslmode=disable
+      - --datasource.pass-file=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    networks: [data, monitoring]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *default-logging
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.100.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      # JSON map of target URI -> password, as expected by redis_exporter.
+      REDIS_PASSWORD_FILE: /run/secrets/redis_exporter_password
+    secrets:
+      - redis_exporter_password
+    networks: [data, monitoring]
+    depends_on:
+      redis:
+        condition: service_healthy
+    logging: *default-logging
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.30.0
+    restart: unless-stopped
+    # app access lets probes reach frontend/backend-api; no published ports.
+    networks: [monitoring, app]
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./infra/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    networks: [monitoring]
+    logging: *default-logging
+
+  flower:
+    image: mher/flower:2.2.0
+    restart: unless-stopped
+    # Private administrative access only: no host ports; app/data networks only.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        exec celery \
+          --broker="amqp://${PROD_RABBITMQ_USER:-emailforensics}:$$(cat /run/secrets/rabbitmq_password)@rabbitmq:5672//" \
+          flower \
+          --port=5555 \
+          --url_prefix=flower \
+          --basic_auth="${PROD_FLOWER_USER:-admin}:$$(cat /run/secrets/flower_password)"
+    secrets:
+      - rabbitmq_password
+      - flower_password
+    networks: [app, data]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 10. Machine Learning Operations (optional)
+  # ---------------------------------------------------------------------------
+  mlflow:
+    profiles: ["mlops"]
+    image: "${IMAGE_REGISTRY:-email-forensics}/mlflow:${IMAGE_TAG:-prod}"
+    build:
+      context: ./infra/mlflow
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Private service: no published ports; data network only. Create the
+    # "mlflow" bucket in MinIO before enabling this profile.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        export AWS_ACCESS_KEY_ID="${PROD_MINIO_ROOT_USER:-emailforensics}"
+        export AWS_SECRET_ACCESS_KEY="$$(cat /run/secrets/minio_root_password)"
+        export MLFLOW_S3_ENDPOINT_URL="http://minio:9000"
+        export AWS_DEFAULT_REGION="us-east-1"
+        exec mlflow server \
+          --host 0.0.0.0 \
+          --port 5000 \
+          --backend-store-uri "postgresql+psycopg2://${PROD_POSTGRES_USER:-emailforensic}:$$(cat /run/secrets/postgres_password)@postgres:5432/${PROD_MLFLOW_DB:-mlflow}" \
+          --artifacts-destination "s3://mlflow" \
+          --serve-artifacts
+    secrets:
+      - postgres_password
+      - minio_root_password
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # 11. Private Worker Connectivity (optional)
+  # ---------------------------------------------------------------------------
+  tailscale:
+    profiles: ["tailscale"]
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      # Tailscale supports the "file:" prefix for TS_AUTHKEY.
+      TS_AUTHKEY: file:/run/secrets/tailscale_authkey
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_HOSTNAME: ${PROD_TAILSCALE_HOSTNAME:-email-forensics-prod}
+      TS_USERSPACE: "false"
+      TS_ACCEPT_DNS: "false"
+    secrets:
+      - tailscale_authkey
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+    logging: *default-logging
+
+networks:
+  app:
+    driver: bridge
+  data:
+    driver: bridge
+    internal: true
+  monitoring:
+    driver: bridge
+    internal: true
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  neo4j_password:
+    file: ./secrets/neo4j_password
+  neo4j_auth:
+    file: ./secrets/neo4j_auth
+  redis_password:
+    file: ./secrets/redis_password
+  redis_exporter_password:
+    file: ./secrets/redis_exporter_password
+  rabbitmq_password:
+    file: ./secrets/rabbitmq_password
+  rabbitmq_config:
+    file: ./secrets/rabbitmq_config
+  minio_root_password:
+    file: ./secrets/minio_root_password
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password
+  grafana_secret_key:
+    file: ./secrets/grafana_secret_key
+  flower_password:
+    file: ./secrets/flower_password
+  app_secret_key:
+    file: ./secrets/app_secret_key
+  tailscale_authkey:
+    file: ./secrets/tailscale_authkey
+
+volumes:
+  postgres_data:
+  neo4j_data:
+  neo4j_logs:
+  neo4j_plugins:
+  redis_data:
+  rabbitmq_data:
+  minio_data:
+  rspamd_data:
+  clamav_data:
+  prometheus_data:
+  grafana_data:
+  loki_data:
+  tempo_data:
+  alloy_data:
+  alertmanager_data:
+  analysis_models:
+  scoring_models:
+  training_workspace:
+  tailscale_state:

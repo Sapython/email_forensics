@@ -1,0 +1,35 @@
+api:
+  dashboard: true
+  # Development only: the dashboard is published on 127.0.0.1:8080.
+  insecure: true
+
+entryPoints:
+  web:
+    address: ":80"
+  traefik:
+    address: ":8080"
+  metrics:
+    address: ":8082"
+
+ping:
+  entryPoint: traefik
+
+providers:
+  docker:
+    endpoint: "unix:///var/run/docker.sock"
+    exposedByDefault: false
+    # Each routed container sets traefik.docker.network explicitly because
+    # Compose prefixes the actual network name with the project name.
+    watch: true
+
+log:
+  level: INFO
+
+accessLog: {}
+
+metrics:
+  prometheus:
+    entryPoint: metrics
+    addEntryPointsLabels: true
+    addRoutersLabels: true
+    addServicesLabels: true

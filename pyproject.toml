@@ -1,0 +1,27 @@
+[project]
+name = "email-forensics-repo"
+version = "0.1.0"
+description = "Email Forensics monorepo: shared contracts, FastAPI backend, workers and runners."
+requires-python = ">=3.11"
+dependencies = [
+    "email-forensics-contracts",
+    "email-forensics-service-kit",
+]
+
+[dependency-groups]
+dev = [
+    "fastapi>=0.115,<1",
+    "grpcio-tools>=1.70,<2",
+    "httpx>=0.27,<1",
+    "pytest>=8,<10",
+    "uvicorn[standard]>=0.30,<1",
+]
+
+[tool.uv.sources]
+email-forensics-contracts = { path = "packages/contracts", editable = true }
+email-forensics-service-kit = { path = "packages/service_kit", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["backend", "."]
+addopts = "-q"
