@@ -30,8 +30,8 @@ For password/app-password **IMAP and POP3** connections created through
   → `orchestration.finalize_parsed` (reads that summary and stores metadata/status). Only
   small status dicts cross Celery/RabbitMQ/Redis, so message bodies never appear in Celery
   result payloads or worker log lines.
-- Scheduled incremental sync every 15 minutes by Celery beat, plus a manual sync
-  endpoint. Per-mailbox Redis locks prevent concurrent syncs.
+- Gmail queues its first sync when authorization succeeds. Later syncs wait at least
+  15 minutes after the previous job finishes. A manual sync endpoint is also available.
 - Pending parse recovery task every 5 minutes for rows left pending by a broker/runner
   outage.
 - Shared API-key protection on mailbox/import routes. The Gmail OAuth callback is
@@ -153,35 +153,27 @@ curl -s -H "X-API-Key: $API_KEY" \
 ```
 
 Google redirects the browser to the callback, which returns JSON containing
-`connection_id`, `email_address`, `investigation_id`, `display_name`, and `status`. The
+`connection_id`, `import_job_id`, `email_address`, `investigation_id`, `display_name`, and
+`status`. The
 callback is intentionally not API-key protected because Google's redirect cannot attach
 that header; its single-use OAuth state is the protection.
 
 Only the signed-in account's Gmail **INBOX** is imported. The app is read-only: it never
 marks messages read, changes labels, sends mail, or deletes anything.
 
-### 3. Start an import sync
+### 3. Monitor the first import
+
+The first import is queued automatically. Use the callback's `import_job_id` to check it:
 
 ```bash
-export CONNECTION_ID="<connection_id from callback>"
-
-curl -s -X POST \
-  -H "X-API-Key: $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"investigation_id":"inv-1"}' \
-  "$BASE/api/v1/connections/$CONNECTION_ID/sync"
-```
-
-The response (`202`) is an import job. Poll it with:
-
-```bash
-export JOB_ID="<job id>"
+export JOB_ID="<import_job_id from callback>"
 curl -s -H "X-API-Key: $API_KEY" "$BASE/api/v1/import-jobs/$JOB_ID"
 ```
 
-Job status values: `queued`, `running`, `succeeded`, `failed`, `skipped` (a sync was
-already running for that mailbox). The first sync is `initial`; later syncs are
-`incremental`. Active connections are also synced automatically every 15 minutes.
+Job status values: `pending_dispatch` (waiting for the broker), `queued`, `running`,
+`succeeded`, `failed`, and `skipped`. The first sync is `initial`; later syncs are
+`incremental`. To request a follow-up early, use `POST /api/v1/connections/{id}/sync`.
+If an import is already active, that request returns the existing job.
 
 ### 4. List imported messages
 
@@ -241,7 +233,7 @@ curl -s -H "X-API-Key: $(cat secrets/api_key)" \
 ```
 
 Upload a small `.eml`, confirm the row moves from `pending` to `parsed`, then connect Gmail
-and run the initial sync. Check `docker compose --env-file .env.prod -f
+and monitor the initial sync. Check `docker compose --env-file .env.prod -f
 docker-compose.prod.yml logs -f backend-api backend-orchestrator runner-email` if a job
 stays queued or pending.
 
@@ -257,7 +249,7 @@ stays queued or pending.
 | Upload returns `202` but stays `pending` | `runner-email` or `backend-orchestrator` down, or wrong queue | Check `runner-email` consumes `runner_email`; recovery re-enqueues pending rows after 2 minutes |
 | `parse_status=failed` | MinIO object unreadable or parser error | Check `parse_error`, MinIO connectivity/credentials; re-uploading the same `.eml` resets failed rows to pending |
 | Row stays `pending` after runner success | Parsed summary object missing from MinIO or `finalize_parsed` failed | Check backend-orchestrator logs and `investigations/<id>/parsed/<sha256>.json` in MinIO; recovery re-enqueues pending parses every 5 minutes |
-| `Could not enqueue sync job` (503) | RabbitMQ unavailable from backend-api | Check RabbitMQ health/logs and retry the sync request |
+| Job stays `pending_dispatch` | RabbitMQ is unavailable | Check RabbitMQ and orchestrator health; the scheduler retries publishing the same job |
 | `Stored secret cannot be decrypted` | `token_encryption_key` changed/lost | Restore original key or reconnect the Gmail mailbox |
 | `skipped` job | Another sync for that mailbox is running | Wait for the active job; check `lock:sync:<connection_id>` TTL only if a worker died unexpectedly |
 

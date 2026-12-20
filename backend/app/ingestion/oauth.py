@@ -194,6 +194,7 @@ def create_gmail_connection(
     email_address: str,
     tokens: dict[str, Any],
 ) -> MailboxConnection:
+    """Stage the connection so the caller can commit it with its initial job."""
     connection = MailboxConnection(
         provider="gmail",
         display_name=display_name,
@@ -205,6 +206,5 @@ def create_gmail_connection(
         status="active",
     )
     session.add(connection)
-    session.commit()
-    session.refresh(connection)
+    session.flush()
     return connection

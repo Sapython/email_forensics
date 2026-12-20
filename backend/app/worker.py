@@ -13,7 +13,8 @@ from datetime import UTC, datetime, timedelta
 from celery import chain
 from email_forensics_kit import create_celery_app
 from email_forensics_kit.storage import get_json_object, parsed_message_key
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
 
 from app.db import SessionLocal
 from app.ingestion.sync import RetryableSyncError, mark_job_failed, run_sync_job
@@ -21,11 +22,14 @@ from app.models import ImportedMessage, ImportJob, MailboxConnection
 
 logger = logging.getLogger(__name__)
 
+SYNC_INTERVAL = timedelta(minutes=15)
+ACTIVE_IMPORT_STATUSES = ("pending_dispatch", "queued", "running")
+
 celery_app = create_celery_app("backend-orchestrator", default_queue="orchestration")
 celery_app.conf.beat_schedule = {
-    "sync-mailboxes-every-15-minutes": {
+    "check-for-due-mailbox-syncs": {
         "task": "orchestration.sync_all_connections",
-        "schedule": 900.0,
+        "schedule": 60.0,
     },
     "recover-pending-parses-every-5-minutes": {
         "task": "orchestration.recover_pending_parses",
@@ -100,49 +104,88 @@ def sync_connection(self, job_id: str) -> None:
         raise self.retry(exc=exc, countdown=countdown)
 
 
+def create_sync_job(
+    session: Session, connection: MailboxConnection, investigation_id: str
+) -> ImportJob:
+    job = ImportJob(
+        connection_id=connection.id,
+        investigation_id=investigation_id,
+        mode="incremental" if connection.cursor else "initial",
+        status="pending_dispatch",
+    )
+    session.add(job)
+    return job
+
+
+def active_import_job(session: Session, connection_id: str) -> ImportJob | None:
+    return session.scalar(
+        select(ImportJob)
+        .where(
+            ImportJob.connection_id == connection_id,
+            ImportJob.status.in_(ACTIVE_IMPORT_STATUSES),
+        )
+        .order_by(ImportJob.created_at.desc())
+        .limit(1)
+    )
+
+
+def dispatch_sync_job(job_id: str) -> bool:
+    """Publish a saved job; keep it pending if the broker is unavailable."""
+    with SessionLocal.begin() as session:
+        job = session.get(ImportJob, job_id, with_for_update=True)
+        if job is None or job.status != "pending_dispatch":
+            return False
+        try:
+            sync_connection.delay(job_id)
+        except Exception:
+            logger.warning("could not enqueue import job %s; will retry", job_id)
+            return False
+        job.status = "queued"
+        return True
+
+
 @celery_app.task(name="orchestration.sync_all_connections")
 def sync_all_connections() -> int:
-    """Queue incremental syncs for active connections without an in-flight job."""
-
-    queued = 0
-    with SessionLocal() as session:
+    """Retry unpublished jobs and queue due mailbox syncs."""
+    cutoff = datetime.now(UTC) - SYNC_INTERVAL
+    with SessionLocal.begin() as session:
+        pending_ids = list(
+            session.scalars(
+                select(ImportJob.id).where(ImportJob.status == "pending_dispatch")
+            )
+        )
         connections = session.scalars(
-            select(MailboxConnection).where(
+            select(MailboxConnection)
+            .where(
                 MailboxConnection.status == "active",
                 MailboxConnection.investigation_id.is_not(None),
+                or_(
+                    MailboxConnection.last_synced_at.is_(None),
+                    MailboxConnection.last_synced_at <= cutoff,
+                ),
             )
+            .with_for_update(skip_locked=True)
         ).all()
+        new_jobs = []
         for connection in connections:
-            active_job = session.scalar(
+            recent_or_active = session.scalar(
                 select(ImportJob.id)
                 .where(
                     ImportJob.connection_id == connection.id,
-                    ImportJob.status.in_(("queued", "running")),
+                    or_(
+                        ImportJob.status.in_(ACTIVE_IMPORT_STATUSES),
+                        ImportJob.finished_at > cutoff,
+                    ),
                 )
                 .limit(1)
             )
-            if active_job is not None:
-                continue
-
-            job = ImportJob(
-                connection_id=connection.id,
-                investigation_id=connection.investigation_id,
-                mode="incremental",
-                status="queued",
-            )
-            session.add(job)
-            session.commit()
-            try:
-                sync_connection.delay(job.id)
-            except Exception:
-                logger.exception("could not enqueue sync job %s", job.id)
-                job.status = "failed"
-                job.error = "Could not enqueue sync job"
-                job.finished_at = datetime.now(UTC)
-                session.commit()
-                continue
-            queued += 1
-    return queued
+            if recent_or_active is None and connection.investigation_id:
+                new_jobs.append(
+                    create_sync_job(session, connection, connection.investigation_id)
+                )
+        session.flush()
+        pending_ids.extend(job.id for job in new_jobs)
+    return sum(dispatch_sync_job(job_id) for job_id in pending_ids)
 
 
 @celery_app.task(name="orchestration.recover_pending_parses")

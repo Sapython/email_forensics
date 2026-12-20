@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import date
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -142,10 +142,6 @@ class ConnectionCreate(BaseModel):
         return self
 
 
-def _sync_mode(connection: MailboxConnection) -> str:
-    return "incremental" if connection.cursor else "initial"
-
-
 def _connection_payload(connection: MailboxConnection) -> dict:
     return {
         "id": connection.id,
@@ -261,7 +257,9 @@ def start_sync(
     payload: SyncRequest | None = None,
     db: Session = Depends(get_db),
 ) -> dict:
-    connection = db.get(MailboxConnection, connection_id)
+    from app.worker import active_import_job, create_sync_job, dispatch_sync_job
+
+    connection = db.get(MailboxConnection, connection_id, with_for_update=True)
     if connection is None:
         raise HTTPException(status_code=404, detail="connection not found")
     if connection.status == "needs_reauth":
@@ -289,30 +287,13 @@ def start_sync(
     if not connection.investigation_id:
         connection.investigation_id = investigation_id
 
-    mode = _sync_mode(connection)
-    job = ImportJob(
-        connection_id=connection.id,
-        investigation_id=investigation_id,
-        mode=mode,
-        status="queued",
-    )
-    db.add(job)
+    job = active_import_job(db, connection.id)
+    if job is None:
+        job = create_sync_job(db, connection, investigation_id)
     db.commit()
+
+    dispatch_sync_job(job.id)
     db.refresh(job)
-
-    # Local import avoids a module cycle through the Celery task module.
-    from app.worker import sync_connection as sync_connection_task
-
-    try:
-        sync_connection_task.delay(job.id)
-    except Exception as exc:
-        job.status = "failed"
-        job.error = "Could not enqueue sync job"
-        job.finished_at = datetime.now(UTC)
-        db.commit()
-        raise HTTPException(
-            status_code=503, detail="could not enqueue sync job; try again shortly"
-        ) from exc
     return _job_payload(job)
 
 

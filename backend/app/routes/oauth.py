@@ -179,10 +179,17 @@ def gmail_callback(
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="Invalid Google token response") from exc
 
+    from app.worker import create_sync_job, dispatch_sync_job
+
+    job = create_sync_job(db, connection, record["investigation_id"])
+    db.commit()
+    dispatch_sync_job(job.id)
+
     return {
         "connection_id": connection.id,
         "email_address": connection.email_address,
         "investigation_id": connection.investigation_id,
         "display_name": connection.display_name,
         "status": connection.status,
+        "import_job_id": job.id,
     }

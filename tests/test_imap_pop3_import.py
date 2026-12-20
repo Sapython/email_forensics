@@ -27,7 +27,7 @@ from app.ingestion.pop3 import Pop3Connector
 from app.ingestion.sync import build_connector
 from app.models import MailboxConnection
 from app.routes import connections as connections_route
-from app.routes.connections import ConnectionCreate, _sync_mode
+from app.routes.connections import ConnectionCreate
 from email_forensics_kit import ConfigError
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -767,18 +767,23 @@ def test_connection_validation_errors_are_not_echoed_by_api(
 
 
 def test_sync_mode_uses_presence_of_any_provider_cursor() -> None:
+    from unittest.mock import Mock
+
+    from app.worker import create_sync_job
+
+    session = Mock()
     connection = MailboxConnection(
         provider="imap", display_name="x", encrypted_secrets="x"
     )
     connection.cursor = {}
-    assert _sync_mode(connection) == "initial"
+    assert create_sync_job(session, connection, "test").mode == "initial"
     connection.cursor = {"uidvalidity": 100, "last_uid": 0}
-    assert _sync_mode(connection) == "incremental"
+    assert create_sync_job(session, connection, "test").mode == "incremental"
     connection.provider = "pop3"
     connection.cursor = {"uidls": []}
-    assert _sync_mode(connection) == "incremental"
+    assert create_sync_job(session, connection, "test").mode == "incremental"
     connection.cursor = {}
-    assert _sync_mode(connection) == "initial"
+    assert create_sync_job(session, connection, "test").mode == "initial"
 
 
 def test_build_connector_supports_imap_and_pop3_encrypted_credentials(
