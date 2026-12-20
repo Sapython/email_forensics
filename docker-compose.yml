@@ -156,6 +156,13 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://frontend.localhost:8080}
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
+      API_KEY: ${API_KEY:-dev-api-key}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://api.localhost:8080}
+      GMAIL_REDIRECT_URI: ${GMAIL_REDIRECT_URI:-http://api.localhost:8080/api/v1/oauth/gmail/callback}
+      MAILBOX_ALLOW_PRIVATE_HOSTS: ${MAILBOX_ALLOW_PRIVATE_HOSTS:-false}
     volumes:
       - ./backend:/app
     networks: [edge, app, data]
@@ -218,6 +225,10 @@ services:
       OTEL_SERVICE_NAME: backend-orchestrator
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MAILBOX_ALLOW_PRIVATE_HOSTS: ${MAILBOX_ALLOW_PRIVATE_HOSTS:-false}
     volumes:
       - ./backend:/app
     networks: [app, data]

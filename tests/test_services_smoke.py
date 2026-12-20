@@ -162,3 +162,50 @@ def test_runner_email_worker_task_parses_message() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "worker ok" in result.stdout
+
+
+def test_runner_email_worker_parses_object_key_and_reports_errors() -> None:
+    script = textwrap.dedent(
+        SCRIPT.format(
+            servicer_class="EmailRunnerServicer",
+            service_name="runner-email",
+            port=50051,
+            rpc_call="s.ParseEmail(pb.ParseEmailRequest(raw_message=RAW), None)",
+        )
+        + textwrap.dedent(
+            """
+            from unittest.mock import patch
+
+            with patch.object(worker, "get_raw_message", return_value=RAW) as fetch, \
+                 patch.object(worker, "put_json_object") as store:
+                result = worker.parse_email_object_task("inv-1", "investigations/inv-1/emails/x.eml")
+            fetch.assert_called_once_with("investigations/inv-1/emails/x.eml")
+            store.assert_called_once()
+            parsed_key, parsed_summary = store.call_args.args
+            assert parsed_key.startswith("investigations/inv-1/parsed/")
+            assert parsed_summary["subject"] == "Hello"
+            assert parsed_summary["text_body"] == "Body text\\n"
+            # Celery must not receive message bodies in the task return value.
+            assert result == {"ok": True}
+
+            with patch.object(worker, "get_raw_message", side_effect=RuntimeError("minio down")):
+                failed = worker.parse_email_object_task("inv-1", "missing.eml")
+            assert failed["ok"] is False
+            assert "minio down" in failed["error"]
+            print("worker object ok")
+            """
+        )
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "runners/email")
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "worker object ok" in result.stdout
