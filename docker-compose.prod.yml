@@ -116,6 +116,11 @@ services:
   # 02. Frontend
   # ---------------------------------------------------------------------------
   frontend:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+    pids_limit: 256
     profiles: ["frontend"]
     image: "${IMAGE_REGISTRY:-email-forensics}/frontend:${IMAGE_TAG:-prod}"
     build:
@@ -155,6 +160,11 @@ services:
   # 03. Main Backend
   # ---------------------------------------------------------------------------
   backend-migrate:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+    pids_limit: 256
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -171,6 +181,11 @@ services:
     logging: *default-logging
 
   backend-api:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -231,6 +246,11 @@ services:
     logging: *default-logging
 
   backend-orchestrator:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -278,6 +298,11 @@ services:
   # 04. AI & Analysis
   # ---------------------------------------------------------------------------
   analysis-worker:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.30"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/analysis-worker:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -319,6 +344,11 @@ services:
     logging: *default-logging
 
   training-worker:
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+    pids_limit: 1024
     profiles: ["training"]
     image: "${IMAGE_REGISTRY:-email-forensics}/analysis-training:${IMAGE_TAG:-prod}"
     build:
@@ -359,6 +389,11 @@ services:
   # 05. Runners
   # ---------------------------------------------------------------------------
   runner-email:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-email:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -396,6 +431,11 @@ services:
     logging: *default-logging
 
   runner-network:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-network:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -429,6 +469,11 @@ services:
     logging: *default-logging
 
   runner-browser:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.40"
+    pids_limit: 1024
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-browser:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -466,6 +511,11 @@ services:
     logging: *default-logging
 
   runner-attachment:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-attachment:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -505,6 +555,11 @@ services:
     logging: *default-logging
 
   runner-traffic:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+    pids_limit: 512
     profiles: ["traffic"]
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-traffic:${IMAGE_TAG:-prod}"
     build:
@@ -545,6 +600,11 @@ services:
   # 06. Scoring Engine
   # ---------------------------------------------------------------------------
   scoring-worker:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+    pids_limit: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/scoring-worker:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -587,6 +647,11 @@ services:
   # 07. Security Engines
   # ---------------------------------------------------------------------------
   rspamd:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    pids_limit: 256
     image: rspamd/rspamd:4.3
     restart: unless-stopped
     volumes:
@@ -596,6 +661,11 @@ services:
     logging: *default-logging
 
   clamav:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.40"
+    pids_limit: 512
     image: clamav/clamav:1.5.5-debian
     restart: unless-stopped
     volumes:
@@ -613,6 +683,11 @@ services:
   # 08. Database & Infrastructure
   # ---------------------------------------------------------------------------
   postgres:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.40"
+    pids_limit: 512
     image: pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
@@ -635,6 +710,11 @@ services:
     logging: *default-logging
 
   neo4j:
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+    pids_limit: 1024
     image: neo4j:5.26-community
     restart: unless-stopped
     environment:
@@ -664,6 +744,11 @@ services:
     logging: *default-logging
 
   redis:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+    pids_limit: 256
     image: redis:7
     restart: unless-stopped
     # The official Redis image does not support REDIS_PASSWORD_FILE natively.
@@ -685,6 +770,11 @@ services:
     logging: *default-logging
 
   rabbitmq:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    pids_limit: 512
     image: rabbitmq:4-management
     hostname: rabbitmq
     restart: unless-stopped
@@ -708,6 +798,11 @@ services:
     logging: *default-logging
 
   minio:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    pids_limit: 512
     # Upstream quay.io/minio/minio is no longer anonymously pullable (2026).
     # pgsty/minio is a drop-in MinIO-compatible fork; override MINIO_IMAGE to
     # point at a private mirror of the upstream image if you have one.
@@ -734,6 +829,11 @@ services:
   # 09. Monitoring & Observability
   # ---------------------------------------------------------------------------
   prometheus:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    pids_limit: 256
     image: prom/prometheus:v3.17.0
     restart: unless-stopped
     command:
@@ -755,6 +855,11 @@ services:
     logging: *default-logging
 
   grafana:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+    pids_limit: 256
     image: grafana/grafana:13.4.0
     restart: unless-stopped
     environment:
@@ -783,6 +888,11 @@ services:
     logging: *default-logging
 
   loki:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+    pids_limit: 256
     image: grafana/loki:3.7.11
     restart: unless-stopped
     command: ["-config.file=/etc/loki/loki.yml"]
@@ -793,6 +903,11 @@ services:
     logging: *default-logging
 
   alloy:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    pids_limit: 256
     profiles: ["host-monitoring"]
     image: grafana/alloy:v1.23.0
     restart: unless-stopped
@@ -812,6 +927,11 @@ services:
     logging: *default-logging
 
   tempo:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+    pids_limit: 256
     image: grafana/tempo:2.10.11
     restart: unless-stopped
     command: ["-config.file=/etc/tempo/tempo.yml"]
@@ -822,6 +942,11 @@ services:
     logging: *default-logging
 
   otel-collector:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+    pids_limit: 256
     image: otel/opentelemetry-collector-contrib:0.167.0
     restart: unless-stopped
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
@@ -836,6 +961,11 @@ services:
     logging: *default-logging
 
   cadvisor:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    pids_limit: 256
     profiles: ["host-monitoring"]
     image: ghcr.io/google/cadvisor:v0.53.0
     restart: unless-stopped
@@ -855,6 +985,11 @@ services:
     logging: *default-logging
 
   node-exporter:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+    pids_limit: 128
     profiles: ["host-monitoring"]
     image: prom/node-exporter:v1.13.1
     restart: unless-stopped
@@ -872,6 +1007,11 @@ services:
     logging: *default-logging
 
   postgres-exporter:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+    pids_limit: 128
     image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
     restart: unless-stopped
     environment:
@@ -888,6 +1028,11 @@ services:
     logging: *default-logging
 
   redis-exporter:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+    pids_limit: 128
     image: oliver006/redis_exporter:v1.100.0
     restart: unless-stopped
     environment:
@@ -903,6 +1048,11 @@ services:
     logging: *default-logging
 
   blackbox-exporter:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+    pids_limit: 128
     image: prom/blackbox-exporter:v0.30.0
     restart: unless-stopped
     # app access lets the probe reach backend-api; no published ports.
@@ -910,6 +1060,11 @@ services:
     logging: *default-logging
 
   alertmanager:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+    pids_limit: 128
     image: prom/alertmanager:v0.35.1
     restart: unless-stopped
     command:
@@ -922,6 +1077,11 @@ services:
     logging: *default-logging
 
   flower:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+    pids_limit: 256
     image: mher/flower:2.2.0
     restart: unless-stopped
     # Private administrative access only: no host ports; app/data networks only.
@@ -950,6 +1110,11 @@ services:
   # 10. Machine Learning Operations (optional)
   # ---------------------------------------------------------------------------
   mlflow:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+    pids_limit: 512
     profiles: ["mlops"]
     image: "${IMAGE_REGISTRY:-email-forensics}/mlflow:${IMAGE_TAG:-prod}"
     build:
@@ -987,6 +1152,11 @@ services:
   # 11. Private Worker Connectivity (optional)
   # ---------------------------------------------------------------------------
   tailscale:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+    pids_limit: 128
     profiles: ["tailscale"]
     image: tailscale/tailscale:v1.106.6
     restart: unless-stopped
