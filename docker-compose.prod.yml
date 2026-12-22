@@ -773,7 +773,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "0.15"
+          cpus: "0.50"
           pids: 512
     image: rabbitmq:4-management
     hostname: rabbitmq
@@ -792,9 +792,9 @@ services:
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 15s
-      timeout: 10s
+      timeout: 20s
       retries: 10
-      start_period: 45s
+      start_period: 120s
     logging: *default-logging
 
   minio:
