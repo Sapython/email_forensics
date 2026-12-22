@@ -740,7 +740,7 @@ services:
       interval: 15s
       timeout: 40s
       retries: 12
-      start_period: 90s
+      start_period: 10m
     logging: *default-logging
 
   redis:
