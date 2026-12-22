@@ -160,10 +160,11 @@ and exits.
 
 ### Resource limits
 
-Both Compose files cap every service with `cpus` and `mem_limit` via the shared `x-res-*`
-anchors at the top of the file, so the full stack can run on a small host without any one
-container starving the others. The caps are ceilings, not reservations. The defaults are
-deliberately conservative:
+Both Compose files cap every service. Development uses the shared `x-res-*` anchors
+(`cpus` + `mem_limit`); production uses `deploy.resources.limits` with `cpus`, `memory` and
+`pids` per service, so the full stack can run on a small host without any one container
+starving the others. The caps are ceilings, not reservations. The defaults are deliberately
+conservative:
 
 - Celery workers run with `--concurrency=${WORKER_CONCURRENCY:-1}`. Set
   `WORKER_CONCURRENCY=2` in `.env` / `.env.prod` if you have spare CPU and RAM.
@@ -174,10 +175,12 @@ deliberately conservative:
   Node `--max-old-space-size`, and OTel Collector memory limiter are all reduced to
   match their container limits.
 - The production API defaults to one uvicorn worker (`PROD_API_WORKERS=1`) and optional
-  profiles (`training`, `mlops`, `traffic`) are not started unless requested.
+  services (`frontend`, `training`, `mlops`, `traffic`, `host-monitoring`) are not started
+  unless requested.
 
 Raise a specific ceiling with a Compose override file instead of editing the shared
-anchors, for example:
+anchors (use `mem_limit` for dev, or the matching `deploy.resources.limits` entry for
+production), for example:
 
 ```yaml
 services:
@@ -205,21 +208,23 @@ $EDITOR .env.prod                          # public URLs (forensics.sapython.me)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 docker compose --env-file .env.prod -f docker-compose.prod.yml \
   --profile mlops --profile training --profile traffic up -d
-# Apply mailbox import tables after deploying:
-docker compose --env-file .env.prod -f docker-compose.prod.yml \
-  run --rm backend-api -m app.migrate upgrade head
 ```
 
 For a backend-only Gmail/`.eml` deployment at `forensics.sapython.me`, follow
 [`docs/gmail-import-deployment.md`](docs/gmail-import-deployment.md), which lists the
 targeted services to start and the ingress/redirect-URI requirements.
 
-- **No Traefik and no host ports in production.** `frontend` and `backend-api` sit on the
-  `app` bridge network only. Nothing in this file makes them reachable from outside Docker.
+- **Database migrations run on deploy.** The API and orchestrator wait for
+  `backend-migrate` to finish applying Alembic migrations.
+- **No Traefik or published ports in the base production file.** `frontend` and
+  `backend-api` communicate on the `app` bridge network. The API also joins `data`.
   Add your own ingress layer (load balancer, tunnel, separate proxy backed by an override
   file, or the optional Tailscale profile) when you need public access. `PROD_PUBLIC_API_URL`
   and `PROD_CORS_ORIGINS` only configure the frontend build and API CORS; they do not create
   routing.
+- **Frontend and host monitoring are opt-in.** Enable the `frontend` profile only after
+  supplying `frontend/Dockerfile`. Enable the `host-monitoring` profile on dedicated hosts
+  that need Alloy, cAdvisor and node-exporter.
 - **No monitoring or admin ports are published.** Grafana, Prometheus, Alertmanager, Flower,
   RabbitMQ management, Neo4j Browser, MinIO console and MLflow are reachable only on internal
   Docker networks. Use an SSH tunnel to the container IP on the protected host, or enable the
@@ -233,7 +238,8 @@ targeted services to start and the ingress/redirect-URI requirements.
   `psycopg2-binary` and `boto3`, which the upstream image lacks.
 - **Production secrets** are file-backed Docker secrets (not Swarm-external secrets), so the
   same file works with plain `docker compose` or another orchestrator that mounts files. See
-  `secrets/README.md` for the format of every secret.
+  `secrets/README.md` for the format of every secret. Set `PROD_SECRETS_DIR` to keep them
+  outside the checkout.
 - **RabbitMQ 4 / Redis 7** do not support the password-file variables used by some images.
   RabbitMQ receives a generated `rabbitmq_config.conf` through `RABBITMQ_CONFIG_FILE`
   (`default_user` / `default_pass`); Redis is started by
@@ -241,6 +247,25 @@ targeted services to start and the ingress/redirect-URI requirements.
   `/run/secrets/redis_password`.
 - **MLflow bucket**: if you prefer a different bucket, change `--artifacts-destination` in
   `docker-compose.prod.yml`.
+
+### Dokploy
+
+Configure a Docker Compose service with this Git repository as its source and
+`./docker-compose.prod.yml` as the Compose path. Set `PROD_SECRETS_DIR=../files/secrets`
+in Dokploy and generate secrets in the service's persistent `files/secrets` directory.
+On a rootful Docker host, keep that directory owned by root with mode `0700`. The
+individual files can then be `0444` so the containers' non-root users can read their own
+read-only mounts, while other host users cannot traverse the directory.
+
+Use the production file together with the Dokploy override:
+
+```bash
+docker compose -p <dokploy-app-name> -f docker-compose.prod.yml \
+  -f docker-compose.dokploy.yml up -d --build --remove-orphans --wait
+```
+
+The override binds the API to host loopback on `18400` (`DOKPLOY_API_PORT` can override it).
+Forward that port over SSH to access `/health`, `/docs`, and `/api/v1/contract`.
 
 ### MinIO image note (2026)
 

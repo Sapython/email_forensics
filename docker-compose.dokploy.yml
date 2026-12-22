@@ -1,0 +1,4 @@
+services:
+  backend-api:
+    ports:
+      - "127.0.0.1:${DOKPLOY_API_PORT:-18400}:8000"

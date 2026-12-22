@@ -78,9 +78,9 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml \
 docker compose --env-file .env.prod -f docker-compose.prod.yml \
   up -d postgres redis rabbitmq minio backend-api backend-orchestrator runner-email
 
-# Create/update the mailbox import tables.
+# Confirm the migration completed; the API and orchestrator wait for it.
 docker compose --env-file .env.prod -f docker-compose.prod.yml \
-  run --rm backend-api -m app.migrate upgrade head
+  logs backend-migrate
 ```
 
 Relevant `.env.prod` values:
@@ -98,6 +98,11 @@ TLS for `forensics.sapython.me` in your ingress/reverse proxy and forward it to
 `email-forensics-prod_app`). Forward `Host` and `X-Forwarded-Proto` so callback URLs and
 logs show HTTPS. If the proxy is outside this Compose project, attach it to that network or
 add a deployment-specific Compose override.
+
+On Dokploy, attach the HTTPS domain to `backend-api` on container port `8000`.
+Set `PROD_GOOGLE_CLIENT_ID` in the Compose environment and store the OAuth
+client secret in the persistent `files/secrets/google_client_secret` mount
+described in the [Dokploy setup](../README.md#dokploy), then redeploy.
 
 Generated secret files used by mailbox import:
 

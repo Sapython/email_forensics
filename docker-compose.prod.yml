@@ -10,6 +10,7 @@
 #   --profile mlops      MLflow (PostgreSQL + MinIO; create the "mlflow" bucket)
 #   --profile traffic    runner-traffic (offline PCAP analysis)
 #   --profile tailscale  private worker connectivity (needs ./secrets/tailscale_authkey)
+#   --profile host-monitoring  cAdvisor, node-exporter and Alloy (host-wide access)
 #
 # Security model:
 #   - Every credential is a Docker secret mounted under /run/secrets; no secret
@@ -45,36 +46,6 @@ x-logging: &default-logging
   options:
     max-size: "10m"
     max-file: "3"
-
-# Per-service resource caps keep the stack usable on a small host. These are
-# ceilings, not reservations, and can be raised with a Compose override file.
-x-res-tiny: &res-tiny
-  cpus: 0.10
-  mem_limit: 64m
-
-x-res-node: &res-node
-  cpus: 0.10
-  mem_limit: 128m
-
-x-res-small: &res-small
-  cpus: 0.25
-  mem_limit: 256m
-
-x-res-medium: &res-medium
-  cpus: 0.50
-  mem_limit: 384m
-
-x-res-worker: &res-worker
-  cpus: 0.50
-  mem_limit: 512m
-
-x-res-api: &res-api
-  cpus: 0.75
-  mem_limit: 512m
-
-x-res-large: &res-large
-  cpus: 1.00
-  mem_limit: 1g
 
 x-prod-runtime-env: &prod-runtime-env
   ENVIRONMENT: production
@@ -146,7 +117,13 @@ services:
   # 02. Frontend
   # ---------------------------------------------------------------------------
   frontend:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512m
+          pids: 256
+    profiles: ["frontend"]
     image: "${IMAGE_REGISTRY:-email-forensics}/frontend:${IMAGE_TAG:-prod}"
     build:
       context: ./frontend
@@ -185,8 +162,35 @@ services:
   # ---------------------------------------------------------------------------
   # 03. Main Backend
   # ---------------------------------------------------------------------------
+  backend-migrate:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 384m
+          pids: 256
+    image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: prod
+    command: ["-m", "app.migrate", "upgrade", "head"]
+    environment: *prod-data-env
+    secrets:
+      - postgres_password
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *default-logging
+
   backend-api:
-    <<: *res-api
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -205,6 +209,7 @@ services:
       - "8000"
       - --workers
       - "${PROD_API_WORKERS:-1}"
+      - --no-access-log
       - --proxy-headers
       - --forwarded-allow-ips=*
     environment:
@@ -221,6 +226,8 @@ services:
     secrets: *prod-backend-secrets
     networks: [app, data]
     depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       neo4j:
@@ -244,7 +251,12 @@ services:
     logging: *default-logging
 
   backend-orchestrator:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 384m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -274,6 +286,8 @@ services:
     secrets: *prod-backend-secrets
     networks: [app, data]
     depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       neo4j:
@@ -290,7 +304,12 @@ services:
   # 04. AI & Analysis
   # ---------------------------------------------------------------------------
   analysis-worker:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.30"
+          memory: 384m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/analysis-worker:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -332,8 +351,12 @@ services:
     logging: *default-logging
 
   training-worker:
-    cpus: 2.00
-    mem_limit: 4g
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 4g
+          pids: 1024
     profiles: ["training"]
     image: "${IMAGE_REGISTRY:-email-forensics}/analysis-training:${IMAGE_TAG:-prod}"
     build:
@@ -374,7 +397,12 @@ services:
   # 05. Runners
   # ---------------------------------------------------------------------------
   runner-email:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 512m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-email:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -412,7 +440,12 @@ services:
     logging: *default-logging
 
   runner-network:
-    <<: *res-small
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 256m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-network:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -446,8 +479,12 @@ services:
     logging: *default-logging
 
   runner-browser:
-    cpus: 1.00
-    mem_limit: 1536m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.40"
+          memory: 1536m
+          pids: 1024
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-browser:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -485,7 +522,12 @@ services:
     logging: *default-logging
 
   runner-attachment:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 384m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-attachment:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -525,7 +567,12 @@ services:
     logging: *default-logging
 
   runner-traffic:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512m
+          pids: 512
     profiles: ["traffic"]
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-traffic:${IMAGE_TAG:-prod}"
     build:
@@ -566,7 +613,12 @@ services:
   # 06. Scoring Engine
   # ---------------------------------------------------------------------------
   scoring-worker:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 384m
+          pids: 512
     image: "${IMAGE_REGISTRY:-email-forensics}/scoring-worker:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -609,7 +661,12 @@ services:
   # 07. Security Engines
   # ---------------------------------------------------------------------------
   rspamd:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 384m
+          pids: 256
     image: rspamd/rspamd:4.3
     restart: unless-stopped
     volumes:
@@ -619,8 +676,12 @@ services:
     logging: *default-logging
 
   clamav:
-    cpus: 1.00
-    mem_limit: 2g
+    deploy:
+      resources:
+        limits:
+          cpus: "0.40"
+          memory: 2g
+          pids: 512
     image: clamav/clamav:1.5.5-debian
     restart: unless-stopped
     volumes:
@@ -638,8 +699,12 @@ services:
   # 08. Database & Infrastructure
   # ---------------------------------------------------------------------------
   postgres:
-    cpus: 1.00
-    mem_limit: 768m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.40"
+          memory: 768m
+          pids: 512
     image: pgvector/pgvector:pg17
     restart: unless-stopped
     command:
@@ -674,8 +739,12 @@ services:
     logging: *default-logging
 
   neo4j:
-    cpus: 1.00
-    mem_limit: 2g
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 2g
+          pids: 1024
     image: neo4j:5.26-community
     restart: unless-stopped
     environment:
@@ -694,9 +763,10 @@ services:
       - neo4j_data:/data
       - neo4j_logs:/logs
       - neo4j_plugins:/plugins
-    networks: [data]
+    # The official image downloads the enabled plugins at startup.
+    networks: [data, neo4j-egress]
     healthcheck:
-      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$$(cut -d/ -f2- /run/secrets/neo4j_auth)\" 'RETURN 1' >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "NEO4J_PASSWORD=\"$$(cut -d/ -f2- /run/secrets/neo4j_auth)\" cypher-shell -u neo4j 'RETURN 1' >/dev/null 2>&1"]
       interval: 15s
       timeout: 10s
       retries: 12
@@ -704,7 +774,12 @@ services:
     logging: *default-logging
 
   redis:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 512m
+          pids: 256
     image: redis:7
     restart: unless-stopped
     # The official Redis image does not support REDIS_PASSWORD_FILE natively.
@@ -726,8 +801,12 @@ services:
     logging: *default-logging
 
   rabbitmq:
-    cpus: 1.00
-    mem_limit: 768m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 768m
+          pids: 512
     image: rabbitmq:4-management
     hostname: rabbitmq
     restart: unless-stopped
@@ -754,7 +833,12 @@ services:
     logging: *default-logging
 
   minio:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 512m
+          pids: 512
     # Upstream quay.io/minio/minio is no longer anonymously pullable (2026).
     # pgsty/minio is a drop-in MinIO-compatible fork; override MINIO_IMAGE to
     # point at a private mirror of the upstream image if you have one.
@@ -782,7 +866,12 @@ services:
   # 09. Monitoring & Observability
   # ---------------------------------------------------------------------------
   prometheus:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 512m
+          pids: 256
     image: prom/prometheus:v3.17.0
     restart: unless-stopped
     command:
@@ -804,8 +893,12 @@ services:
     logging: *default-logging
 
   grafana:
-    cpus: 0.30
-    mem_limit: 384m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 384m
+          pids: 256
     image: grafana/grafana:13.4.0
     restart: unless-stopped
     environment:
@@ -834,7 +927,12 @@ services:
     logging: *default-logging
 
   loki:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 384m
+          pids: 256
     image: grafana/loki:3.7.11
     restart: unless-stopped
     command: ["-config.file=/etc/loki/loki.yml"]
@@ -845,7 +943,13 @@ services:
     logging: *default-logging
 
   alloy:
-    <<: *res-small
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 256m
+          pids: 256
+    profiles: ["host-monitoring"]
     image: grafana/alloy:v1.23.0
     restart: unless-stopped
     command:
@@ -864,7 +968,12 @@ services:
     logging: *default-logging
 
   tempo:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 384m
+          pids: 256
     image: grafana/tempo:2.10.11
     restart: unless-stopped
     command: ["-config.file=/etc/tempo/tempo.yml"]
@@ -875,8 +984,12 @@ services:
     logging: *default-logging
 
   otel-collector:
-    cpus: 0.25
-    mem_limit: 384m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 384m
+          pids: 256
     image: otel/opentelemetry-collector-contrib:0.167.0
     restart: unless-stopped
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
@@ -891,7 +1004,13 @@ services:
     logging: *default-logging
 
   cadvisor:
-    <<: *res-small
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 256m
+          pids: 256
+    profiles: ["host-monitoring"]
     image: ghcr.io/google/cadvisor:v0.53.0
     restart: unless-stopped
     privileged: true
@@ -910,7 +1029,13 @@ services:
     logging: *default-logging
 
   node-exporter:
-    <<: *res-tiny
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 64m
+          pids: 128
+    profiles: ["host-monitoring"]
     image: prom/node-exporter:v1.13.1
     restart: unless-stopped
     command:
@@ -927,7 +1052,12 @@ services:
     logging: *default-logging
 
   postgres-exporter:
-    <<: *res-tiny
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+          memory: 64m
+          pids: 128
     image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
     restart: unless-stopped
     environment:
@@ -944,7 +1074,12 @@ services:
     logging: *default-logging
 
   redis-exporter:
-    <<: *res-tiny
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+          memory: 64m
+          pids: 128
     image: oliver006/redis_exporter:v1.100.0
     restart: unless-stopped
     environment:
@@ -960,15 +1095,25 @@ services:
     logging: *default-logging
 
   blackbox-exporter:
-    <<: *res-tiny
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+          memory: 64m
+          pids: 128
     image: prom/blackbox-exporter:v0.30.0
     restart: unless-stopped
-    # app access lets probes reach frontend/backend-api; no published ports.
+    # app access lets the probe reach backend-api; no published ports.
     networks: [monitoring, app]
     logging: *default-logging
 
   alertmanager:
-    <<: *res-node
+    deploy:
+      resources:
+        limits:
+          cpus: "0.03"
+          memory: 128m
+          pids: 128
     image: prom/alertmanager:v0.35.1
     restart: unless-stopped
     command:
@@ -981,7 +1126,12 @@ services:
     logging: *default-logging
 
   flower:
-    <<: *res-medium
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 384m
+          pids: 256
     image: mher/flower:2.2.0
     restart: unless-stopped
     # Private administrative access only: no host ports; app/data networks only.
@@ -1010,7 +1160,12 @@ services:
   # 10. Machine Learning Operations (optional)
   # ---------------------------------------------------------------------------
   mlflow:
-    <<: *res-worker
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512m
+          pids: 512
     profiles: ["mlops"]
     image: "${IMAGE_REGISTRY:-email-forensics}/mlflow:${IMAGE_TAG:-prod}"
     build:
@@ -1048,7 +1203,12 @@ services:
   # 11. Private Worker Connectivity (optional)
   # ---------------------------------------------------------------------------
   tailscale:
-    <<: *res-node
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 128m
+          pids: 128
     profiles: ["tailscale"]
     image: tailscale/tailscale:v1.106.6
     restart: unless-stopped
@@ -1077,43 +1237,45 @@ networks:
   data:
     driver: bridge
     internal: true
+  neo4j-egress:
+    driver: bridge
   monitoring:
     driver: bridge
     internal: true
 
 secrets:
   postgres_password:
-    file: ./secrets/postgres_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/postgres_password
   neo4j_password:
-    file: ./secrets/neo4j_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/neo4j_password
   neo4j_auth:
-    file: ./secrets/neo4j_auth
+    file: ${PROD_SECRETS_DIR:-./secrets}/neo4j_auth
   redis_password:
-    file: ./secrets/redis_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/redis_password
   redis_exporter_password:
-    file: ./secrets/redis_exporter_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/redis_exporter_password
   rabbitmq_password:
-    file: ./secrets/rabbitmq_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/rabbitmq_password
   rabbitmq_config:
-    file: ./secrets/rabbitmq_config
+    file: ${PROD_SECRETS_DIR:-./secrets}/rabbitmq_config
   minio_root_password:
-    file: ./secrets/minio_root_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/minio_root_password
   grafana_admin_password:
-    file: ./secrets/grafana_admin_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/grafana_admin_password
   grafana_secret_key:
-    file: ./secrets/grafana_secret_key
+    file: ${PROD_SECRETS_DIR:-./secrets}/grafana_secret_key
   flower_password:
-    file: ./secrets/flower_password
+    file: ${PROD_SECRETS_DIR:-./secrets}/flower_password
   app_secret_key:
-    file: ./secrets/app_secret_key
+    file: ${PROD_SECRETS_DIR:-./secrets}/app_secret_key
   api_key:
-    file: ./secrets/api_key
+    file: ${PROD_SECRETS_DIR:-./secrets}/api_key
   token_encryption_key:
-    file: ./secrets/token_encryption_key
+    file: ${PROD_SECRETS_DIR:-./secrets}/token_encryption_key
   google_client_secret:
-    file: ./secrets/google_client_secret
+    file: ${PROD_SECRETS_DIR:-./secrets}/google_client_secret
   tailscale_authkey:
-    file: ./secrets/tailscale_authkey
+    file: ${PROD_SECRETS_DIR:-./secrets}/tailscale_authkey
 
 volumes:
   postgres_data:
