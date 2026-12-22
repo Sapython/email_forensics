@@ -713,7 +713,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "1.00"
+          cpus: "2.00"
           pids: 1024
     image: neo4j:5.26-community
     restart: unless-stopped
