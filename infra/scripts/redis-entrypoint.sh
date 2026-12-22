@@ -13,6 +13,8 @@ umask 077
 conf="$(mktemp /tmp/redis-XXXXXX.conf)"
 {
   printf 'requirepass %s\n' "$(cat "$secret_file")"
+  printf 'maxmemory 256mb\n'
+  printf 'maxmemory-policy allkeys-lru\n'
   printf 'protected-mode yes\n'
   printf 'appendonly yes\n'
   printf 'appendfsync everysec\n'

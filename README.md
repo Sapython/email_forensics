@@ -158,6 +158,37 @@ Development defaults for credentials are in `.env.example` (the checked-in `.env
 the PostgreSQL values). `minio-client` creates the `email-forensics` and `mlflow` buckets
 and exits.
 
+### Resource limits
+
+Both Compose files cap every service with `cpus` and `mem_limit` via the shared `x-res-*`
+anchors at the top of the file, so the full stack can run on a small host without any one
+container starving the others. The caps are ceilings, not reservations. The defaults are
+deliberately conservative:
+
+- Celery workers run with `--concurrency=${WORKER_CONCURRENCY:-1}`. Set
+  `WORKER_CONCURRENCY=2` in `.env` / `.env.prod` if you have spare CPU and RAM.
+- RabbitMQ has a container-aware memory watermark
+  (`infra/rabbitmq/20-limits.conf`), two Erlang schedulers, and longer healthcheck
+  startup grace so it is not marked unhealthy while booting on a busy host.
+- Neo4j heap/page cache, PostgreSQL buffers, Redis `maxmemory`, MinIO `GOMEMLIMIT`,
+  Node `--max-old-space-size`, and OTel Collector memory limiter are all reduced to
+  match their container limits.
+- The production API defaults to one uvicorn worker (`PROD_API_WORKERS=1`) and optional
+  profiles (`training`, `mlops`, `traffic`) are not started unless requested.
+
+Raise a specific ceiling with a Compose override file instead of editing the shared
+anchors, for example:
+
+```yaml
+services:
+  neo4j:
+    mem_limit: 3g
+```
+
+On a host with more headroom, start only the services you need (for example the
+`postgres redis rabbitmq minio backend-api backend-orchestrator runner-email` subset used
+by mailbox import) instead of every default service.
+
 ## Production
 
 Prerequisites: a container registry if you are not building on the host. This stack does not

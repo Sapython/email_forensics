@@ -43,12 +43,43 @@ name: email-forensics-prod
 x-logging: &default-logging
   driver: json-file
   options:
-    max-size: "20m"
-    max-file: "5"
+    max-size: "10m"
+    max-file: "3"
+
+# Per-service resource caps keep the stack usable on a small host. These are
+# ceilings, not reservations, and can be raised with a Compose override file.
+x-res-tiny: &res-tiny
+  cpus: 0.10
+  mem_limit: 64m
+
+x-res-node: &res-node
+  cpus: 0.10
+  mem_limit: 128m
+
+x-res-small: &res-small
+  cpus: 0.25
+  mem_limit: 256m
+
+x-res-medium: &res-medium
+  cpus: 0.50
+  mem_limit: 384m
+
+x-res-worker: &res-worker
+  cpus: 0.50
+  mem_limit: 512m
+
+x-res-api: &res-api
+  cpus: 0.75
+  mem_limit: 512m
+
+x-res-large: &res-large
+  cpus: 1.00
+  mem_limit: 1g
 
 x-prod-runtime-env: &prod-runtime-env
   ENVIRONMENT: production
   LOG_LEVEL: ${PROD_LOG_LEVEL:-INFO}
+  MALLOC_ARENA_MAX: "2"
   OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
   OTEL_EXPORTER_OTLP_PROTOCOL: grpc
   OTEL_RESOURCE_ATTRIBUTES: deployment.environment=production
@@ -115,6 +146,7 @@ services:
   # 02. Frontend
   # ---------------------------------------------------------------------------
   frontend:
+    <<: *res-worker
     image: "${IMAGE_REGISTRY:-email-forensics}/frontend:${IMAGE_TAG:-prod}"
     build:
       context: ./frontend
@@ -129,6 +161,7 @@ services:
     command: ["server.js"]
     environment:
       NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=384"
       HOSTNAME: 0.0.0.0
       PORT: "3000"
       NEXT_TELEMETRY_DISABLED: "1"
@@ -146,13 +179,14 @@ services:
       interval: 30s
       timeout: 5s
       retries: 5
-      start_period: 20s
+      start_period: 60s
     logging: *default-logging
 
   # ---------------------------------------------------------------------------
   # 03. Main Backend
   # ---------------------------------------------------------------------------
   backend-api:
+    <<: *res-api
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -170,7 +204,7 @@ services:
       - --port
       - "8000"
       - --workers
-      - "${PROD_API_WORKERS:-2}"
+      - "${PROD_API_WORKERS:-1}"
       - --proxy-headers
       - --forwarded-allow-ips=*
     environment:
@@ -206,10 +240,11 @@ services:
       interval: 30s
       timeout: 5s
       retries: 5
-      start_period: 30s
+      start_period: 60s
     logging: *default-logging
 
   backend-orchestrator:
+    <<: *res-medium
     image: "${IMAGE_REGISTRY:-email-forensics}/backend:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -228,7 +263,7 @@ services:
       - --loglevel=INFO
       - -Q
       - orchestration
-      - --concurrency=2
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: backend-orchestrator
@@ -255,6 +290,7 @@ services:
   # 04. AI & Analysis
   # ---------------------------------------------------------------------------
   analysis-worker:
+    <<: *res-medium
     image: "${IMAGE_REGISTRY:-email-forensics}/analysis-worker:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -272,7 +308,7 @@ services:
       - -Q
       - analysis
       - --loglevel=INFO
-      - --concurrency=2
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env]
       OTEL_SERVICE_NAME: analysis-worker
@@ -296,6 +332,8 @@ services:
     logging: *default-logging
 
   training-worker:
+    cpus: 2.00
+    mem_limit: 4g
     profiles: ["training"]
     image: "${IMAGE_REGISTRY:-email-forensics}/analysis-training:${IMAGE_TAG:-prod}"
     build:
@@ -307,7 +345,7 @@ services:
     # The "training" Dockerfile target owns its CMD (training script/entrypoint).
     # No ports are published; access this service from the dedicated compute host
     # over SSH or the optional Tailscale node.
-    shm_size: "2gb"
+    shm_size: "1gb"
     environment:
       <<: [*prod-runtime-env, *prod-data-env]
       OTEL_SERVICE_NAME: training-worker
@@ -336,6 +374,7 @@ services:
   # 05. Runners
   # ---------------------------------------------------------------------------
   runner-email:
+    <<: *res-worker
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-email:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -353,7 +392,7 @@ services:
       - -Q
       - runner_email
       - --loglevel=INFO
-      - --concurrency=4
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: runner-email
@@ -373,6 +412,7 @@ services:
     logging: *default-logging
 
   runner-network:
+    <<: *res-small
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-network:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -390,7 +430,7 @@ services:
       - -Q
       - runner_network
       - --loglevel=INFO
-      - --concurrency=4
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: runner-network
@@ -406,6 +446,8 @@ services:
     logging: *default-logging
 
   runner-browser:
+    cpus: 1.00
+    mem_limit: 1536m
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-browser:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -414,7 +456,7 @@ services:
     restart: unless-stopped
     working_dir: /app
     init: true
-    shm_size: "1gb"
+    shm_size: "512m"
     security_opt:
       - no-new-privileges:true
     command:
@@ -427,7 +469,7 @@ services:
       - -Q
       - runner_browser
       - --loglevel=INFO
-      - --concurrency=2
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: runner-browser
@@ -443,6 +485,7 @@ services:
     logging: *default-logging
 
   runner-attachment:
+    <<: *res-medium
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-attachment:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -460,14 +503,14 @@ services:
       - -Q
       - runner_attachment
       - --loglevel=INFO
-      - --concurrency=2
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env, *prod-forensics-clients-env]
       OTEL_SERVICE_NAME: runner-attachment
       TMPDIR: /tmp
     # Isolated temporary filesystem for attachment extraction; no host temp dirs.
     tmpfs:
-      - /tmp:size=1g,mode=1777
+      - /tmp:size=512m,mode=1777
     secrets: *prod-data-secrets
     networks: [app, data]
     depends_on:
@@ -482,6 +525,7 @@ services:
     logging: *default-logging
 
   runner-traffic:
+    <<: *res-worker
     profiles: ["traffic"]
     image: "${IMAGE_REGISTRY:-email-forensics}/runner-traffic:${IMAGE_TAG:-prod}"
     build:
@@ -500,13 +544,13 @@ services:
       - -Q
       - runner_traffic
       - --loglevel=INFO
-      - --concurrency=1
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env]
       OTEL_SERVICE_NAME: runner-traffic
       TMPDIR: /tmp
     tmpfs:
-      - /tmp:size=2g,mode=1777
+      - /tmp:size=512m,mode=1777
     secrets: *prod-data-secrets
     networks: [app, data]
     depends_on:
@@ -522,6 +566,7 @@ services:
   # 06. Scoring Engine
   # ---------------------------------------------------------------------------
   scoring-worker:
+    <<: *res-medium
     image: "${IMAGE_REGISTRY:-email-forensics}/scoring-worker:${IMAGE_TAG:-prod}"
     build:
       context: .
@@ -539,7 +584,7 @@ services:
       - -Q
       - scoring
       - --loglevel=INFO
-      - --concurrency=2
+      - --concurrency=${WORKER_CONCURRENCY:-1}
     environment:
       <<: [*prod-runtime-env, *prod-data-env]
       OTEL_SERVICE_NAME: scoring-worker
@@ -564,6 +609,7 @@ services:
   # 07. Security Engines
   # ---------------------------------------------------------------------------
   rspamd:
+    <<: *res-medium
     image: rspamd/rspamd:4.3
     restart: unless-stopped
     volumes:
@@ -573,6 +619,8 @@ services:
     logging: *default-logging
 
   clamav:
+    cpus: 1.00
+    mem_limit: 2g
     image: clamav/clamav:1.5.5-debian
     restart: unless-stopped
     volumes:
@@ -583,15 +631,29 @@ services:
       interval: 30s
       timeout: 10s
       retries: 10
-      start_period: 180s
+      start_period: 300s
     logging: *default-logging
 
   # ---------------------------------------------------------------------------
   # 08. Database & Infrastructure
   # ---------------------------------------------------------------------------
   postgres:
+    cpus: 1.00
+    mem_limit: 768m
     image: pgvector/pgvector:pg17
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - max_connections=100
     environment:
       POSTGRES_USER: ${PROD_POSTGRES_USER:-emailforensic}
       POSTGRES_DB: ${PROD_POSTGRES_DB:-emailforensic}
@@ -608,10 +670,12 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 30s
+      start_period: 45s
     logging: *default-logging
 
   neo4j:
+    cpus: 1.00
+    mem_limit: 2g
     image: neo4j:5.26-community
     restart: unless-stopped
     environment:
@@ -621,9 +685,9 @@ services:
       NEO4J_PLUGINS: '["apoc","graph-data-science"]'
       NEO4J_dbms_security_procedures_unrestricted: "apoc.*,gds.*"
       NEO4J_dbms_security_procedures_allowlist: "apoc.*,gds.*"
-      NEO4J_server_memory_heap_initial__size: 1G
-      NEO4J_server_memory_heap_max__size: 2G
-      NEO4J_server_memory_pagecache_size: 1G
+      NEO4J_server_memory_heap_initial__size: 384m
+      NEO4J_server_memory_heap_max__size: 768m
+      NEO4J_server_memory_pagecache_size: 512m
     secrets:
       - neo4j_auth
     volumes:
@@ -636,10 +700,11 @@ services:
       interval: 15s
       timeout: 10s
       retries: 12
-      start_period: 90s
+      start_period: 150s
     logging: *default-logging
 
   redis:
+    <<: *res-worker
     image: redis:7
     restart: unless-stopped
     # The official Redis image does not support REDIS_PASSWORD_FILE natively.
@@ -657,10 +722,12 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 15s
+      start_period: 20s
     logging: *default-logging
 
   rabbitmq:
+    cpus: 1.00
+    mem_limit: 768m
     image: rabbitmq:4-management
     hostname: rabbitmq
     restart: unless-stopped
@@ -669,21 +736,25 @@ services:
     # the main config file; RABBITMQ_CONFIG_FILE adds the .conf suffix.
     environment:
       RABBITMQ_CONFIG_FILE: /run/secrets/rabbitmq_config
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2"
     secrets:
       - source: rabbitmq_config
         target: rabbitmq_config.conf
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/20-limits.conf:/etc/rabbitmq/conf.d/20-limits.conf:ro
     networks: [data]
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 15s
-      timeout: 10s
+      interval: 20s
+      timeout: 15s
       retries: 10
-      start_period: 45s
+      start_period: 120s
+    stop_grace_period: 30s
     logging: *default-logging
 
   minio:
+    <<: *res-worker
     # Upstream quay.io/minio/minio is no longer anonymously pullable (2026).
     # pgsty/minio is a drop-in MinIO-compatible fork; override MINIO_IMAGE to
     # point at a private mirror of the upstream image if you have one.
@@ -693,6 +764,7 @@ services:
     environment:
       MINIO_ROOT_USER: ${PROD_MINIO_ROOT_USER:-emailforensics}
       MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+      GOMEMLIMIT: 384MiB
     secrets:
       - minio_root_password
     volumes:
@@ -703,13 +775,14 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 20s
+      start_period: 30s
     logging: *default-logging
 
   # ---------------------------------------------------------------------------
   # 09. Monitoring & Observability
   # ---------------------------------------------------------------------------
   prometheus:
+    <<: *res-worker
     image: prom/prometheus:v3.17.0
     restart: unless-stopped
     command:
@@ -731,6 +804,8 @@ services:
     logging: *default-logging
 
   grafana:
+    cpus: 0.30
+    mem_limit: 384m
     image: grafana/grafana:13.4.0
     restart: unless-stopped
     environment:
@@ -759,6 +834,7 @@ services:
     logging: *default-logging
 
   loki:
+    <<: *res-medium
     image: grafana/loki:3.7.11
     restart: unless-stopped
     command: ["-config.file=/etc/loki/loki.yml"]
@@ -769,6 +845,7 @@ services:
     logging: *default-logging
 
   alloy:
+    <<: *res-small
     image: grafana/alloy:v1.23.0
     restart: unless-stopped
     command:
@@ -787,6 +864,7 @@ services:
     logging: *default-logging
 
   tempo:
+    <<: *res-medium
     image: grafana/tempo:2.10.11
     restart: unless-stopped
     command: ["-config.file=/etc/tempo/tempo.yml"]
@@ -797,6 +875,8 @@ services:
     logging: *default-logging
 
   otel-collector:
+    cpus: 0.25
+    mem_limit: 384m
     image: otel/opentelemetry-collector-contrib:0.167.0
     restart: unless-stopped
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
@@ -811,6 +891,7 @@ services:
     logging: *default-logging
 
   cadvisor:
+    <<: *res-small
     image: ghcr.io/google/cadvisor:v0.53.0
     restart: unless-stopped
     privileged: true
@@ -829,6 +910,7 @@ services:
     logging: *default-logging
 
   node-exporter:
+    <<: *res-tiny
     image: prom/node-exporter:v1.13.1
     restart: unless-stopped
     command:
@@ -845,6 +927,7 @@ services:
     logging: *default-logging
 
   postgres-exporter:
+    <<: *res-tiny
     image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
     restart: unless-stopped
     environment:
@@ -861,6 +944,7 @@ services:
     logging: *default-logging
 
   redis-exporter:
+    <<: *res-tiny
     image: oliver006/redis_exporter:v1.100.0
     restart: unless-stopped
     environment:
@@ -876,6 +960,7 @@ services:
     logging: *default-logging
 
   blackbox-exporter:
+    <<: *res-tiny
     image: prom/blackbox-exporter:v0.30.0
     restart: unless-stopped
     # app access lets probes reach frontend/backend-api; no published ports.
@@ -883,6 +968,7 @@ services:
     logging: *default-logging
 
   alertmanager:
+    <<: *res-node
     image: prom/alertmanager:v0.35.1
     restart: unless-stopped
     command:
@@ -895,6 +981,7 @@ services:
     logging: *default-logging
 
   flower:
+    <<: *res-medium
     image: mher/flower:2.2.0
     restart: unless-stopped
     # Private administrative access only: no host ports; app/data networks only.
@@ -923,6 +1010,7 @@ services:
   # 10. Machine Learning Operations (optional)
   # ---------------------------------------------------------------------------
   mlflow:
+    <<: *res-worker
     profiles: ["mlops"]
     image: "${IMAGE_REGISTRY:-email-forensics}/mlflow:${IMAGE_TAG:-prod}"
     build:
@@ -960,6 +1048,7 @@ services:
   # 11. Private Worker Connectivity (optional)
   # ---------------------------------------------------------------------------
   tailscale:
+    <<: *res-node
     profiles: ["tailscale"]
     image: tailscale/tailscale:v1.106.6
     restart: unless-stopped
