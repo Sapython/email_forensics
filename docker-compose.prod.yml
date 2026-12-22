@@ -738,7 +738,7 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "NEO4J_PASSWORD=\"$$(cut -d/ -f2- /run/secrets/neo4j_auth)\" cypher-shell -u neo4j 'RETURN 1' >/dev/null 2>&1"]
       interval: 15s
-      timeout: 10s
+      timeout: 40s
       retries: 12
       start_period: 90s
     logging: *default-logging
